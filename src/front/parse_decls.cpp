@@ -2705,14 +2705,18 @@ u32 Parser::operator_name() {
         n += token_name(k);
         if (k == Tok::Comma) comma_op_ = true;
         if (k == Tok::Amp && is(Tok::LParen)) {
-            usize j = 1;
-            for (int d = 0; peek(j).kind != Tok::Eof && (d > 0 || peek(j).kind != Tok::RParen); ++j) {
-                Tok t = peek(j).kind;
-                if (t == Tok::Comma && d == 0) break;
-                d += (opens(t) || t == Tok::Lt) - (closes(t) || t == Tok::Gt);
+            usize end = closer(pos_);
+            if (end > pos_) {
+                bool has_comma = false;
+                for (usize q = pos_ + 1; q < end; ++q) {
+                    Tok t = toks_[q].kind;
+                    if (t == Tok::Comma) { has_comma = true; break; }
+                    if (opens(t)) { usize c = closer(q); if (c > q && c < end) q = c; }
+                    else if (t == Tok::Lt) { usize c = angle_end(q); if (c > q && c < end) q = c; }
+                }
+                bool member = cur_class_ || (pos_ >= 3 && toks_[pos_ - 3].kind == Tok::ColonColon);
+                if (!has_comma && (end == pos_ + 1) == member) amp_op_ = true;
             }
-            bool member = cur_class_ || (pos_ >= 3 && toks_[pos_ - 3].kind == Tok::ColonColon);
-            if (peek(j).kind == Tok::RParen && (j == 1) == member) amp_op_ = true;
         }
     } else if (k == Tok::StrLit && peek(1).kind == Tok::Ident) {
         next();
@@ -6279,6 +6283,7 @@ void Parser::top_level() {
                 cur_ns_ = id;
             }
             if (view_filter_ && !in_runtime() && cxx()) {
+                if (cur_ns_ < ns_view_hidden_.size()) ns_view_hidden_[cur_ns_] = 0;
                 auto& v = tu_view_decls_[ns_view_key(cur_ns_)];
                 Pair<u32, u32> at = {static_cast<u32>(tu_count_), read_of_line(peek().loc().line)};
                 if (v.empty() || v.back() != at) v.push_back(at);
@@ -6683,7 +6688,12 @@ void Parser::top_level() {
                             td = static_cast<TemplateDef*>(te->p);
                     if (td && !spec_args_.empty()) {
                         Func* f = declare_func(decl_name, ty, dloc, params);
-                        td->func_inst[targ_key(template_args(td, spec_args_))] = f, ++td->func_epoch, forget_func_hits();
+                        {
+                            String fk = targ_key(template_args(td, spec_args_));
+                            inst_key_cache_[f] = fk;
+                            td->func_inst[std::move(fk)] = f;
+                        }
+                        ++td->func_epoch, forget_func_hits();
                         f->tmpl_inst = true;
                         if (reason) delete_reasons_[f] = reason;
                         deleted_specs_.insert(f);
@@ -6751,11 +6761,17 @@ void Parser::top_level() {
                     if (te && te->kind == EntryKind::Template) td = static_cast<TemplateDef*>(te->p);
                 }
                 if (td && !spec_args_.empty()) {
-                    Func*& inst = td->func_inst[targ_key(template_args(td, spec_args_))];
+                    String fk = targ_key(template_args(td, spec_args_));
+                    inst_key_cache_[f] = fk;
+                    Func*& inst = td->func_inst[fk];
                     if (inst && inst != f && !inst->body && !inst->lazy && !inst->link && inst->tmpl_inst) inst->link = f;
                     inst = f, ++td->func_epoch, forget_func_hits();
                     f->tmpl_inst = true;
                     f->inst_of = td;
+                    if (!f->runtime && earlier_inst_indexed_ > 0) {
+                        auto& bucket = earlier_inst_by_hash_[inst_hash_key(f->name, fk)];
+                        if (!contains(bucket, f)) bucket.push_back(f);
+                    }
                     if (td->deleted) kept_specs_.insert(f);
                     if (any_of(f->defaults, [](u32 d) { return d != 0; })) {
                         ThinVec<PlainPair<u32, TArg>> b;

@@ -1527,8 +1527,19 @@ u32 Parser::read_of_line(u32 line) const {
 }
 
 bool Parser::reads_have(const Vec<u32>& reads, u32 read) const {
-    if (read < diag_foreign_base) [[likely]]
+    if (read < diag_foreign_base) [[likely]] {
+        if (parse_setup.unit_reads && tu_count_ < parse_setup.unit_reads->size()
+            && &reads == &(*parse_setup.unit_reads)[tu_count_]) {
+            ensure_tu_reads();
+            return read < tu_uread_stamp_.size() && tu_uread_stamp_[read] == tu_read_epoch_;
+        }
+        if (parse_setup.exact_reads && tu_count_ < parse_setup.exact_reads->size()
+            && &reads == &(*parse_setup.exact_reads)[tu_count_]) {
+            ensure_tu_reads();
+            return read < tu_eread_stamp_.size() && tu_eread_stamp_[read] == tu_read_epoch_;
+        }
         return std::ranges::binary_search(reads, read);
+    }
     const auto& fr = *parse_setup.foreign_reads;
     u32 first = 0;
     for (const auto& [b, at] : fr)
@@ -1539,27 +1550,68 @@ bool Parser::reads_have(const Vec<u32>& reads, u32 read) const {
     });
 }
 
-bool Parser::read_reached(u32 read, bool exact) const {
-    if (!parse_setup.read_after || read >= diag_foreign_base || tu_count_ >= parse_setup.read_after->size()) return true;
-    const Vec<u32>& reads = (*parse_setup.exact_reads)[tu_count_];
-    const Vec<u32>& after = (*parse_setup.read_after)[tu_count_];
-    auto it = std::ranges::lower_bound(reads, read);
-    bool here = it != reads.end() && *it == read;
-    if (!here && exact) return false;
-    u32 line = here ? after[usize(it - reads.begin())] : 0;
-    if (!line) return true;
-    view_late_ = true;
-    if (read_line_unit_ != tu_count_) {
-        read_line_unit_ = tu_count_;
-        read_line_at_.clear();
-        for (u32 l : after)
-            if (l) read_line_at_[l] = 0;
+void Parser::ensure_tu_reads() const {
+    if (tu_read_built_ == tu_count_) return;
+    tu_read_built_ = tu_count_;
+    ++tu_read_epoch_;
+    if (tu_read_epoch_ == 0) {
+        tu_uread_stamp_.clear();
+        tu_eread_stamp_.clear();
+        tu_read_epoch_ = 1;
+    }
+    u32 max_r = 0;
+    if (parse_setup.unit_reads && tu_count_ < parse_setup.unit_reads->size()) {
+        const Vec<u32>& ur = (*parse_setup.unit_reads)[tu_count_];
+        if (!ur.empty()) max_r = max(max_r, ur.back());
+    }
+    if (parse_setup.exact_reads && tu_count_ < parse_setup.exact_reads->size()) {
+        const Vec<u32>& er = (*parse_setup.exact_reads)[tu_count_];
+        if (!er.empty()) max_r = max(max_r, er.back());
+    }
+    if (max_r >= tu_uread_stamp_.size()) {
+        usize sz = max<usize>(usize(max_r) + 64, tu_uread_stamp_.size() * 2);
+        tu_uread_stamp_.resize(sz, 0);
+        tu_eread_stamp_.resize(sz, 0);
+        tu_eread_pos_.resize(sz, 0);
+    }
+    bool need_scan = false;
+    read_line_at_.clear();
+    if (parse_setup.read_after && tu_count_ < parse_setup.read_after->size()) {
+        for (u32 l : (*parse_setup.read_after)[tu_count_])
+            if (l) read_line_at_[l] = 0, need_scan = true;
+    }
+    if (need_scan) {
         for (usize i = tu_start_; i < prog_end_ && toks_[i].kind != Tok::Eof; ++i) {
             if (toks_[i].kind == Tok::Ident && toks_[i].sym == sym_tu_end_) break;
             if (auto at = read_line_at_.find(toks_[i].line); at != read_line_at_.end()) at->second = i;
         }
     }
-    return pos_ > read_line_at_[line];
+    if (parse_setup.unit_reads && tu_count_ < parse_setup.unit_reads->size()) {
+        const Vec<u32>& ur = (*parse_setup.unit_reads)[tu_count_];
+        for (u32 r : ur) tu_uread_stamp_[r] = tu_read_epoch_;
+    }
+    if (parse_setup.exact_reads && tu_count_ < parse_setup.exact_reads->size()) {
+        const Vec<u32>& er = (*parse_setup.exact_reads)[tu_count_];
+        const Vec<u32>* ra = parse_setup.read_after && tu_count_ < parse_setup.read_after->size()
+            ? &(*parse_setup.read_after)[tu_count_] : nullptr;
+        for (usize k = 0; k < er.size(); ++k) {
+            u32 r = er[k];
+            tu_eread_stamp_[r] = tu_read_epoch_;
+            u32 l = ra && k < ra->size() ? (*ra)[k] : 0;
+            tu_eread_pos_[r] = l ? read_line_at_[l] : 0;
+        }
+    }
+}
+
+bool Parser::read_reached(u32 read, bool exact) const {
+    if (!parse_setup.read_after || read >= diag_foreign_base || tu_count_ >= parse_setup.read_after->size()) return true;
+    ensure_tu_reads();
+    bool here = read < tu_eread_stamp_.size() && tu_eread_stamp_[read] == tu_read_epoch_;
+    if (!here && exact) return false;
+    usize p = here ? tu_eread_pos_[read] : 0;
+    if (!p) return true;
+    view_late_ = true;
+    return pos_ > p;
 }
 
 bool Parser::unseen_exact(const void* p) const {
@@ -1576,14 +1628,22 @@ bool Parser::anon_ns_unseen(u32 id) const {
     if (n.reads.empty() || n.unit == tu_count_ + 1 || !parse_setup.exact_reads || tu_count_ >= parse_setup.exact_reads->size())
         return false;
     const Vec<u32>& reads = (*parse_setup.exact_reads)[tu_count_];
-    return none_of(n.reads, [&](u32 r) { return std::ranges::binary_search(reads, r); });
+    return none_of(n.reads, [&](u32 r) { return reads_have(reads, r); });
 }
 
 bool Parser::ns_view_hides(u64 id) const {
     if (id < ns_view_seen_.size() && ns_view_seen_[id] == tu_count_ + 1) return false;
+    bool normal = !foreign_pos() && !class_inst_depth_ && !(fn_ && fn_->inst_depth);
+    if (normal && id < ns_view_hidden_.size() && ns_view_hidden_[id] == tu_count_ + 1) return true;
     view_late_ = false;
-    if (view_hides(ns_view_key(id), false, true)) return true;
-    if (!view_late_ && !foreign_pos() && !class_inst_depth_ && !(fn_ && fn_->inst_depth)) {
+    if (view_hides(ns_view_key(id), false, true)) {
+        if (!view_late_ && normal) {
+            if (id >= ns_view_hidden_.size()) ns_view_hidden_.resize(nss_.size());
+            ns_view_hidden_[id] = u32(tu_count_ + 1);
+        }
+        return true;
+    }
+    if (!view_late_ && normal) {
         if (id >= ns_view_seen_.size()) ns_view_seen_.resize(nss_.size());
         ns_view_seen_[id] = u32(tu_count_ + 1);
     }
@@ -2048,8 +2108,11 @@ Program parse(LexResult& lx, usize user_start, bool cxx) {
 
 bool Parser::link_member_specialization(Func* f) {
     String sig = Types::signature(f);
-    for (usize i = 0; i < prog_.funcs.size(); ++i)
-        if (Func* g = prog_.funcs[i]; g != f && g->name == f->name && g->cls && g->cls->is_struct() && g->cls != f->cls
+    Vec<Func*> named;
+    for (u32 i = last_function_named(f->name); i != UINT32_MAX; i = earlier_named_[i])
+        named.push_back(prog_.funcs[i]);
+    for (usize k = named.size(); k-- > 0;)
+        if (Func* g = named[k]; g != f && g->name == f->name && g->cls && g->cls->is_struct() && g->cls != f->cls
             && g->body && !g->inst_of && !g->runtime && g->is_static == f->is_static
             && g->const_method == f->const_method && g->vol_method == f->vol_method && g->ref_qual == f->ref_qual
             && Types::signature(g) == sig) {
@@ -2070,20 +2133,24 @@ u32 Parser::last_function_named(u32 name) {
 }
 
 bool Parser::link_earlier_unit_instance(Func* f) {
-    auto key = [](Func* x) {
-        for (const auto& [k, i] : x->inst_of->func_inst)
-            if (i == x) return String(k);
-        return String("?");
+    auto key_of = [&](Func* x) -> StringView {
+        if (auto it = inst_key_cache_.find(x); it != inst_key_cache_.end()) return it->second;
+        return "?";
     };
-    Vec<Func*> named;
-    for (u32 i = last_function_named(f->name); i != UINT32_MAX; i = earlier_named_[i])
-        named.push_back(prog_.funcs[i]);
-    if (named.empty()) return false;
-    reverse(named);
-    String sig = Types::signature(f), fk = key(f);
-    for (Func* g : named)
+    for (; earlier_inst_indexed_ < prog_.funcs.size(); ++earlier_inst_indexed_) {
+        Func* g = prog_.funcs[earlier_inst_indexed_];
+        if (g->inst_of && !g->runtime) {
+            StringView gk = key_of(g);
+            earlier_inst_by_hash_[inst_hash_key(g->name, gk)].push_back(g);
+        }
+    }
+    StringView fk = key_of(f);
+    auto it = earlier_inst_by_hash_.find(inst_hash_key(f->name, fk));
+    if (it == earlier_inst_by_hash_.end()) return false;
+    String sig = Types::signature(f);
+    for (Func* g : it->second)
         if (g != f && g->name == f->name && g->inst_of && g->inst_of != f->inst_of && g->body && !g->runtime
-            && same_type(g->ty, f->ty) && Types::signature(g) == sig && key(g) == fk) {
+            && same_type(g->ty, f->ty) && key_of(g) == fk && Types::signature(g) == sig) {
             f->link = g;
             f->lazy = nullptr;
             use(g);

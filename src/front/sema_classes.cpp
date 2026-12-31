@@ -905,11 +905,16 @@ bool Parser::run_static_inits() {
 bool Parser::use_crtp_members() {
     usize n = lazy_queue_.size();
     for (usize i = 0; i < deferred_static_inits_.size(); ++i)
-        if (const DeferredStaticInit& d = deferred_static_inits_[i]; d.g && !d.owner && !d.g->referenced && !d.def)
+        if (DeferredStaticInit& d = deferred_static_inits_[i]; d.g && !d.owner && !d.g->referenced && !d.def && !d.crtp_done) {
+            bool all_complete = true;
             for (const auto& [sym, a] : d.cls->sd->bindings)
-                if (a.ty && a.ty->is_struct() && a.ty->sd && a.ty->sd->user_class && is_base_of(d.cls, a.ty, nullptr))
+                if (a.ty && a.ty->is_struct() && a.ty->sd && a.ty->sd->user_class && is_base_of(d.cls, a.ty, nullptr)) {
+                    all_complete &= a.ty->sd->complete;
                     for (Func* f : a.ty->sd->methods.vec)
                         if (f->in_class && !f->body) use(f);
+                }
+            if (all_complete) d.crtp_done = true;
+        }
     return lazy_queue_.size() > n;
 }
 
@@ -1494,8 +1499,24 @@ u8 Parser::hierarchy_access(StructDef* sd) {
 
 void Parser::access_classes(Func* ctx, AccessClasses& out) {
     ++access_asked_;
+    u32 gen = ++access_mark_gen_;
+    if (gen == 0) {
+        access_mark_map_.clear();
+        gen = ++access_mark_gen_;
+    }
     auto add = [&](StructDef* d) {
-        if (!std::ranges::contains(out, d)) out.push_back(d);
+        if (out.size() < 12) {
+            if (!std::ranges::contains(out, d)) out.push_back(d);
+            return;
+        }
+        if (out.size() == 12) {
+            for (StructDef* x : out) access_mark_map_[x] = gen;
+        }
+        u32& m = access_mark_map_[d];
+        if (m != gen) {
+            m = gen;
+            out.push_back(d);
+        }
     };
     auto befriended = [&](u32 name, Type* cls = nullptr) {
         auto it = befrienders_.find(plain_name(name));
@@ -7932,6 +7953,7 @@ Func* Parser::dispatcher_of(Func* f) {
         if (f->ty->base->is_aggregate()) d->params[0]->name = sym_ret_;
         prog_.funcs.push_back(d);
         dispatch_order_.push_back(f);
+        dispatchers_of_base_[f->cls->sd].push_back(f);
     }
     return d;
 }
@@ -8060,12 +8082,19 @@ Func* Parser::class_id_func(const String& name, Type* ret, ListRef<Type*> ps) {
 }
 
 Func* Parser::dynamic_cast_offset_func(Type* from, Type* target) {
-    for (const DynamicCastOffset& d : dynamic_cast_offsets_)
+    u64 k = (u64(reinterpret_cast<uptr>(from->sd)) * 0x9e3779b97f4a7c15ull)
+          ^ u64(reinterpret_cast<uptr>(target ? target->sd : nullptr));
+    if (auto it = dcoff_idx_.find(k); it != dcoff_idx_.end()) {
+        const DynamicCastOffset& d = dynamic_cast_offsets_[it->second];
         if (d.from->sd == from->sd && (d.target ? target && d.target->sd == target->sd : !target)) return d.f;
+        for (const DynamicCastOffset& e : dynamic_cast_offsets_)
+            if (e.from->sd == from->sd && (e.target ? target && e.target->sd == target->sd : !target)) return e.f;
+    }
     String name = String(interner().name(from->sd->name)) + "::__dcoff_";
     name += target ? interner().name(target->sd->name) : StringView("void");
     Func* off = class_id_func(name, long_type, {int_type, long_type});
     dynamic_cast_offsets_.push_back({from, target, off});
+    dcoff_idx_.try_emplace(k, dynamic_cast_offsets_.size() - 1);
     return off;
 }
 
@@ -8665,12 +8694,14 @@ void Parser::list_poly_bases() {
             ++pb.version;
         }
         ++poly_bases_[c->sd].version, ++poly_epoch_;
+        poly_use_pending_.push_back(c);
     }
     for (; objects_listed_ < object_classes_.size(); ++objects_listed_) {
         StructDef* sd = object_classes_[objects_listed_];
         bases(sd);
         for (StructDef* b : seen) ++poly_bases_[b].version;
         ++poly_bases_[sd].version, ++poly_epoch_;
+        obj_use_pending_.push_back(sd);
     }
 }
 
@@ -8687,6 +8718,109 @@ Vec<Type*> Parser::poly_family(Type* t) {
 void Parser::finish_polymorphism() {
     SrcLoc loc{};
     list_poly_bases();
+    bool whole = !tu_main_lines_ || peek().kind == Tok::Eof;
+    if (!whole) {
+        auto use_class_virtuals = [&](Type* c) {
+            if (!c->sd->has_objects && !view_on_) return;
+            Vec<StructDef*> bs{c->sd};
+            auto walk = [&](auto& self, StructDef* sd) -> void {
+                for (const BaseSpec& b : sd->bases)
+                    if (!b.is_virtual && !std::ranges::contains(bs, b.ty->sd)) {
+                        bs.push_back(b.ty->sd);
+                        self(self, b.ty->sd);
+                    }
+            };
+            walk(walk, c->sd);
+            for (const VBase& v : c->sd->vbases) {
+                if (!std::ranges::contains(bs, v.ty->sd)) bs.push_back(v.ty->sd);
+                walk(walk, v.ty->sd);
+            }
+            for (StructDef* b : bs) {
+                auto it = dispatchers_of_base_.find(b);
+                if (it == dispatchers_of_base_.end()) continue;
+                for (Func* f : it->second) {
+                    if (c->sd->poly_repeat) [[unlikely]] {
+                        Vec<Pair<i32, u32>> views;
+                        class_views(c, f->cls, views);
+                        for (auto& [id, at] : views) {
+                            u32 io = 0;
+                            Func* impl = subobject_overrider(c, at, f, &io);
+                            if (!impl->is_pure) use(impl);
+                        }
+                    } else {
+                        Func* impl = final_overrider(c, f);
+                        if (!impl->is_pure) use(impl);
+                    }
+                }
+            }
+        };
+        if (!poly_use_pending_.empty()) {
+            Vec<Type*> pend = std::move(poly_use_pending_);
+            poly_use_pending_.clear();
+            for (Type* c : pend) use_class_virtuals(c);
+        }
+        if (!obj_use_pending_.empty()) {
+            Vec<StructDef*> pend = std::move(obj_use_pending_);
+            obj_use_pending_.clear();
+            for (StructDef* sd : pend) {
+                i32 id = sd->class_id;
+                if (id > 0 && usize(id) <= poly_classes_.size() && poly_classes_[id - 1]->sd == sd)
+                    use_class_virtuals(poly_classes_[id - 1]);
+            }
+        }
+        for (; dispatch_checked_ < dispatch_order_.size(); ++dispatch_checked_) {
+            Func* f = dispatch_order_[dispatch_checked_];
+            for (Type* c : poly_family(f->cls)) {
+                if (!c->sd->has_objects && !view_on_) continue;
+                if (c->sd->poly_repeat) [[unlikely]] {
+                    Vec<Pair<i32, u32>> views;
+                    class_views(c, f->cls, views);
+                    for (auto& [id, at] : views) {
+                        u32 io = 0;
+                        Func* impl = subobject_overrider(c, at, f, &io);
+                        if (!impl->is_pure) use(impl);
+                    }
+                } else {
+                    Func* impl = final_overrider(c, f);
+                    if (!impl->is_pure) use(impl);
+                }
+            }
+            if (!f->is_pure) use(f);
+        }
+        for (auto& [t, f] : ddel_funcs_) {
+            u32 v = poly_bases_[t->sd].version + 1;
+            if (del_use_version_[f] == v) continue;
+            del_use_version_[f] = v;
+            for (Type* c : poly_family(t)) {
+                Type* tag = nullptr;
+                if (Func* dd = destroying_delete_of(c, &tag)) use(dd);
+            }
+        }
+        for (auto& [t, f] : mdel_funcs_) {
+            u32 v = poly_bases_[t->sd].version + 1;
+            if (del_use_version_[f] == v) continue;
+            del_use_version_[f] = v;
+            static const u32 sym = interner().intern("operator delete");
+            Vec<Func*> mt;
+            collect_methods(t, sym, mt);
+            for (Type* c : poly_family(t)) {
+                if (c->sd == t->sd) continue;
+                Vec<Func*> mc;
+                collect_methods(c, sym, mc);
+                Type* tag = nullptr;
+                if (!mc.empty() && mc != mt && !destroying_delete_of(c, &tag)) {
+                    for (Func* m : mc) use(m);
+                }
+            }
+        }
+        return;
+    }
+    if (!poly_built_final_) {
+        poly_built_final_ = true;
+        polished_epoch_ = UINT32_MAX;
+        ids_classes_ = SIZE_MAX;
+        dispatch_checked_ = 0;
+    }
     u32 epoch = poly_epoch_;
     bool same = epoch == polished_epoch_;
     bool all = ids_classes_ != poly_classes_.size() || ids_subs_ != sub_ids_.size();
@@ -9139,8 +9273,12 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
 
 void Parser::wrap_main_for_statics() {
     if (static_objs_.empty() || !prog_.main) return;
-    for (usize i = 0; i < static_objs_.size(); ++i)
-        if (Func* d = full_dtor(static_objs_[i].obj->ty->elem()); d && !d->body) use(d), drain_lazy();
+    for (usize i = 0; i < static_objs_.size();) {
+        usize n0 = lazy_queue_.size();
+        for (; i < static_objs_.size(); ++i)
+            if (Func* d = full_dtor(static_objs_[i].obj->ty->elem()); d && !d->body) use(d);
+        if (lazy_queue_.size() > n0) drain_lazy();
+    }
     no_static_pick_ = true;
     Func* user = prog_.main;
     user->name = interner().intern("main.user");

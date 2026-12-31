@@ -113,10 +113,10 @@ i64 Parser::func_id(Func* f, Type* sig) {
     if (!id) {
         id = first_func_id + i64(func_by_id_.size());
         func_by_id_.push_back(f);
-        addr_taken_[sig_key(view != f ? visible_func_type(f) : sig)].push_back(f);
+        fp_note_addr_taken(sig_key(view != f ? visible_func_type(f) : sig), f);
     }
     i64 r = id;
-    if (view != f && func_ids_.try_emplace(view, r).second) addr_taken_[sig_key(sig)].push_back(view);
+    if (view != f && func_ids_.try_emplace(view, r).second) fp_note_addr_taken(sig_key(sig), view);
     return r;
 }
 
@@ -304,6 +304,7 @@ Func* Parser::dispatcher_for(Type* fty, bool wrapper, bool noproto) {
     if (d->ty->variadic) d->params.push_back(d->va = new_var(0, ptr(char_type))), d->locals.push_back(d->va);
     fp_dispatchers_[key] = {.fn = d, .fty = fty, .built_fns = SIZE_MAX, .built_cls = SIZE_MAX, .wrapper = wrapper, .noproto = noproto,
                             .user_call = !in_runtime()};
+    fp_dirty_keys_.push_back(key);
     return d;
 }
 
@@ -1275,8 +1276,12 @@ Expr* Parser::assign_function(Expr* obj, Expr* c, SrcLoc loc, Expr* made) {
         } else {
             ob = made ? comma(made, cast(addr_of(c), ptr(void_type))) : heap_copy(cls, c, loc);
         }
-        auto& users = wrapper_users_[wrap_key(fty)];
-        if (!contains(users, cls)) users.push_back(cls);
+        String wk = wrap_key(fty);
+        auto& users = wrapper_users_[wk];
+        if (!contains(users, cls)) {
+            users.push_back(cls);
+            fp_dirty_wk_.push_back(std::move(wk));
+        }
     } else if ((c->kind == ExprKind::Int && c->ival == 0)
                || (c->ty->is_ptr() && c->ty->base->kind == TypeKind::Void)) {
         if (has_effects(c)) return comma(c, assign_function(obj, int_lit(0, long_type, loc), loc));
@@ -1429,6 +1434,7 @@ bool Parser::build_callable_manager() {
     const Entry* e = hook_entry(HookId::rt_callable_manage);
     if (!e || e->kind != EntryKind::Func) return false;
     Func* d = static_cast<Func*>(e->p);
+    usize from = callable_mgr_ ? built_callables_ : 0;
     callable_mgr_ = d;
     built_callables_ = callables_.size();
     if (d->params.size() != d->ty->params.size()) {
@@ -1437,11 +1443,20 @@ bool Parser::build_callable_manager() {
     }
     SrcLoc loc{};
     Override in_d(fn_, d);
-    d->locals = d->params;
-    Stmt* sw = mk_stmt(StmtKind::Switch, loc);
-    sw->expr = var_ref(d->params[0], loc);
-    Stmt* body = mk_stmt(StmtKind::Block, loc);
-    for (Type* c : callables_) {
+    if (!callable_sw_) {
+        d->locals = d->params;
+        callable_sw_ = mk_stmt(StmtKind::Switch, loc);
+        callable_sw_->expr = var_ref(d->params[0], loc);
+        callable_body_ = mk_stmt(StmtKind::Block, loc);
+        callable_sw_->body = callable_body_;
+        Stmt* top = block_of({callable_sw_}, loc);
+        top->list().push_back(return_of(int_lit(0, ptr(void_type), loc), loc));
+        d->body = top;
+    }
+    Stmt* sw = callable_sw_;
+    Stmt* body = callable_body_;
+    for (usize ci = from; ci < callables_.size(); ++ci) {
+        Type* c = callables_[ci];
         Stmt* cs = mk_stmt(StmtKind::Case, loc);
         cs->case_value = -callable_ids_[c->sd];
         sw->list().push_back(cs);
@@ -1478,10 +1493,6 @@ bool Parser::build_callable_manager() {
         Expr* outer = cond_of({ptr(void_type), op_is(0), clone, inner}, loc);
         body->list().push_back(return_of(outer, loc));
     }
-    sw->body = body;
-    Stmt* top = block_of({sw}, loc);
-    top->list().push_back(return_of(int_lit(0, ptr(void_type), loc), loc));
-    d->body = top;
     return true;
 }
 
@@ -1827,33 +1838,116 @@ void Parser::warn_fp_casts() {
     }
 }
 
+String Parser::fp_bare_sig(Type* t) {
+    Override c_enums(c_enum_keys_, true);
+    String k = sig_key(t);
+    for (const char* cv : {"~kv", "~k", "~v"})
+        for (usize a; (a = k.find(cv)) != String::npos;) k.erase(a, std::strlen(cv));
+    for (usize a = 0; (a = k.find("__anon_struct@", a)) != String::npos; ++a)
+        if (usize b = k.find_first_not_of("0123456789", a + 14); b != String::npos && k[b] == '*') k.erase(a + 13, b - a - 13);
+    return k;
+}
+
+void Parser::fp_note_addr_taken(const String& sk, Func* f) {
+    ++fp_addr_ver_;
+    addr_taken_[sk].push_back(f);
+    fp_dirty_sk_.push_back(sk);
+    if (unit_langs_ && (!f->cls || f->is_static)) {
+        String bk = fp_bare_sig(visible_func_type(f));
+        if (fp_bare_seen_.insert(sk).second) fp_by_bare_[bk].push_back(sk);
+        fp_dirty_bare_.push_back(std::move(bk));
+    }
+}
+
 bool Parser::build_fn_dispatchers() {
     bool changed = build_callable_manager();
-    auto bare = [&](Type* t) {
-        Override c_enums(c_enum_keys_, true);
-        String k = sig_key(t);
-        for (const char* cv : {"~kv", "~k", "~v"})
-            for (usize a; (a = k.find(cv)) != String::npos;) k.erase(a, std::strlen(cv));
-        for (usize a = 0; (a = k.find("__anon_struct@", a)) != String::npos; ++a)
-            if (usize b = k.find_first_not_of("0123456789", a + 14); b != String::npos && k[b] == '*') k.erase(a + 13, b - a - 13);
-        return k;
-    };
-    UnorderedMap<String, Vec<String>> by_bare;
+    bool whole = !tu_main_lines_ || peek().kind == Tok::Eof;
+    bool wide_dirty = fp_wide_last_ver_ != fp_addr_ver_
+        || fp_wide_last_cf_ != fp_cast_fns_.size()
+        || fp_wide_last_cfr_ != fp_cast_from_.size()
+        || fp_wide_built_ == SIZE_MAX;
+    if (whole && wide_dirty) {
+        fp_wide_last_ver_ = fp_addr_ver_;
+        fp_wide_last_cf_ = fp_cast_fns_.size();
+        fp_wide_last_cfr_ = fp_cast_from_.size();
+        changed |= build_fp_wide();
+    }
+    if (!callbacks_.empty()) changed |= build_callbacks();
+    bool loads = loads_libraries();
+    bool first_final = whole && !fp_did_final_full_;
+    bool full = first_final
+        || (whole && wide_dirty)
+        || fp_open_.size() != fp_last_open_sz_
+        || fp_raw_.size() != fp_last_raw_sz_
+        || mfp_bases_.size() != fp_last_mfp_sz_
+        || fp_to_data_ != fp_last_data_
+        || asm_code_addrs_ != fp_last_asm_
+        || loads != fp_last_loads_;
+    if (full) {
+        if (whole) fp_did_final_full_ = true;
+        if (first_final && unit_langs_) {
+            fp_by_bare_.clear();
+            fp_bare_seen_.clear();
+            for (auto& [k, fs] : addr_taken_)
+                if (auto f = find_if(fs, [](Func* f) { return !f->cls || f->is_static; }); f != fs.end()) {
+                    fp_bare_seen_.insert(k);
+                    fp_by_bare_[fp_bare_sig(visible_func_type(*f))].push_back(k);
+                }
+        }
+        fp_last_open_sz_ = fp_open_.size();
+        fp_last_raw_sz_ = fp_raw_.size();
+        fp_last_mfp_sz_ = mfp_bases_.size();
+        fp_last_data_ = fp_to_data_;
+        fp_last_asm_ = asm_code_addrs_;
+        fp_last_loads_ = loads;
+        fp_dirty_keys_.clear();
+        fp_dirty_sk_.clear();
+        fp_dirty_wk_.clear();
+        fp_dirty_bare_.clear();
+    }
+    Vec<String> work_keys;
+    if (!full) {
+        if (fp_dirty_keys_.empty() && fp_dirty_sk_.empty() && fp_dirty_wk_.empty()
+            && fp_dirty_bare_.empty() && fp_open_keys_.empty())
+            return changed;
+        UnorderedSet<String> seen_k;
+        auto push_k = [&](const String& k) {
+            if (seen_k.insert(k).second) work_keys.push_back(k);
+        };
+        for (const String& k : fp_dirty_keys_) push_k(k);
+        fp_dirty_keys_.clear();
+        for (const String& sk : fp_dirty_sk_)
+            if (auto it = fp_by_sk_.find(sk); it != fp_by_sk_.end())
+                for (const String& k : it->second) push_k(k);
+        fp_dirty_sk_.clear();
+        for (const String& wk : fp_dirty_wk_)
+            if (auto it = fp_by_wk_.find(wk); it != fp_by_wk_.end())
+                for (const String& k : it->second) push_k(k);
+        fp_dirty_wk_.clear();
+        for (const String& bk : fp_dirty_bare_)
+            if (auto it = fp_by_ck_.find(bk); it != fp_by_ck_.end())
+                for (const String& k : it->second) push_k(k);
+        fp_dirty_bare_.clear();
+        for (const String& k : fp_open_keys_) push_k(k);
+        if (work_keys.empty()) return changed;
+    } else {
+        work_keys.reserve(fp_dispatchers_.size());
+        for (auto& [k, _] : fp_dispatchers_) work_keys.push_back(k);
+    }
+    auto bare = [&](Type* t) { return fp_bare_sig(t); };
+    auto& by_bare = fp_by_bare_;
     UnorderedMap<Type*, String> vt_keys;
     auto vt_key = [&](Type* vt) -> const String& {
         auto [it, fresh] = vt_keys.try_emplace(vt);
         if (fresh) it->second = sig_key(vt);
         return it->second;
     };
-    if (unit_langs_)
-        for (auto& [k, fs] : addr_taken_)
-            if (auto f = find_if(fs, [](Func* f) { return !f->cls || f->is_static; }); f != fs.end())
-                by_bare[bare(visible_func_type(*f))].push_back(k);
-    if (peek().kind == Tok::Eof) changed |= build_fp_wide();
-    changed |= build_callbacks();
     bool cands_checked = false;
     auto data_sigs = fp_to_data_ ? fp_cast_from_.find(String()) : fp_cast_from_.end();
-    for (auto& [key, info] : fp_dispatchers_) {
+    for (const String& key : work_keys) {
+        auto dit = fp_dispatchers_.find(key);
+        if (dit == fp_dispatchers_.end()) continue;
+        FpInfo& info = dit->second;
         auto plain = [&] {
             Type t = *info.fty;
             if (info.wrapper) t.fn_const = false, t.mref = 0;
@@ -1865,6 +1959,19 @@ bool Parser::build_fn_dispatchers() {
         }
         const String& sk = info.sk;
         bool open = info.noproto || (!info.wrapper && !info.fty->variadic && fp_open_.contains(sk));
+        if (fp_indexed_keys_.insert(key).second) {
+            fp_by_sk_[sk].push_back(key);
+            if (info.wrapper) fp_by_wk_[wrap_key(info.fty)].push_back(key);
+            else fp_by_wk_[sk].push_back(key);
+            if (unit_langs_) {
+                if (info.c_key.empty()) {
+                    Type c_view = plain();
+                    info.c_key = bare(&c_view);
+                }
+                fp_by_ck_[info.c_key].push_back(key);
+            }
+        }
+        if (open && !contains(fp_open_keys_, key)) fp_open_keys_.push_back(key);
         bool data_in = !info.wrapper && data_sigs != fp_cast_from_.end() && data_sigs->second.contains(sk);
         if (open) {
             if (fp_cands_.size() != func_by_id_.size()) {
@@ -1925,14 +2032,17 @@ bool Parser::build_fn_dispatchers() {
                 Type c_view = plain();
                 info.c_key = bare(&c_view);
             }
-            if (auto it = by_bare.find(info.c_key); it != by_bare.end())
+            if (auto it = by_bare.find(info.c_key);
+                it != by_bare.end() && (it->second.size() > 1 || (!it->second.empty() && it->second[0] != sk))) {
+                UnorderedSet<Func*> mseen;
                 for (const String& k : it->second)
                     if (k != sk)
                         for (Func* f : addr_taken_[k])
-                            if (!contains(merged, f)) merged.push_back(f);
-            if (!merged.empty())
-                for (Func* f : addr_taken_[sk])
-                    if (!contains(merged, f)) merged.push_back(f);
+                            if (mseen.insert(f).second) merged.push_back(f);
+                if (!merged.empty())
+                    for (Func* f : addr_taken_[sk])
+                        if (mseen.insert(f).second) merged.push_back(f);
+            }
         }
         auto& fns = !merged.empty() ? merged : open ? info.open_fns : !via_base.empty() ? with_bases : addr_taken_[sk];
         auto this_to = [&](Expr* v, Type* cls) {
