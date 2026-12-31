@@ -827,6 +827,125 @@ struct Program {
     Func* ubsan = nullptr;
     Unique<Plugin::Program> view;
     Vec<u32> asm_defs, asm_undefs;
+
+    struct IRLinkData {
+        UnorderedMap<const Expr*, Pair<u8, i64>> expr_relocs; // 0=FuncId, 1=ClassId, 2=ExcTypeId
+        struct GlobIdReloc {
+            Var* g;
+            u32 offset;
+            u8 width;
+            u8 kind;
+            i64 local_id;
+        };
+        Vec<GlobIdReloc> global_id_relocs;
+        struct FuncInfo {
+            String link_sym;
+            String disp_key;
+            String aux_key;
+            Func* default_fn = nullptr;
+            u32 cid_offset = 0;
+            u32 init_prio = 65536;
+            u8 kind = 4;      // IR::LinkKind
+            u8 disp_kind = 0; // IR::DispKind
+            u8 self_param = 0;
+            bool is_main = false;
+            bool is_tu_init = false;
+            bool is_tu_tls_fini = false;
+            bool is_pure = false;
+            bool is_sret = false;
+            bool fp_noproto = false;
+            bool fp_can_wide = false;
+            bool is_weak_undef = false;
+        };
+        UnorderedMap<const Func*, FuncInfo> func_info;
+        struct GlobalInfo {
+            String link_sym;
+            String section_name;
+            u8 kind = 4; // IR::LinkKind
+        };
+        UnorderedMap<const Var*, GlobalInfo> global_info;
+        struct FpEntry {
+            String sig_key;
+            Func* fn = nullptr;
+            i64 local_id = 0;
+            bool is_weak = false;
+            bool can_wide = false;
+        };
+        Vec<FpEntry> fp_entries;
+        struct RebaseDesc {
+            u32 from_cid_off = 0;
+            u32 from_at = 0;
+            u32 to_ptr_off = 0;
+            u32 to_off = 0;
+            bool active = false;
+            bool from_vbase = false;
+            bool to_vbase = false;
+        };
+        struct VBaseRegion {
+            u32 offset = 0;
+            u32 extent = 0;
+            u32 ptr_offset = 0;
+        };
+        struct PolyBase {
+            String base_key;
+            u32 offset = 0;
+            u32 cid_offset = 0;
+            bool is_public = true;
+            bool is_ambiguous = false;
+        };
+        struct PolyVOver {
+            String vdisp_key;
+            Func* target = nullptr;
+            i64 this_delta = 0;
+            i64 covar_delta = 0;
+            RebaseDesc rebase;
+            bool covar_is_ptr = false;
+        };
+        struct PolyClass {
+            String type_key;
+            String type_info_sym;
+            Vec<PolyBase> bases;
+            Vec<PolyVOver> voverrides;
+            Vec<VBaseRegion> vbase_regions;
+            Func* ddel_fn = nullptr;
+            Func* mdel_fn = nullptr;
+            i32 local_cid = 0;
+            u32 size = 0;
+            u32 align = 0;
+            u32 cid_offset = 0;
+            bool has_objects = false;
+        };
+        Vec<PolyClass> poly_classes;
+        struct ExcBase {
+            String base_key;
+            i64 code = 1;
+        };
+        struct ExcType {
+            String type_key;
+            Func* dtor = nullptr;
+            Vec<ExcBase> catchable_bases;
+            i32 local_id = 0;
+            u32 header_size = 16;
+            bool is_ptr = false, is_void_ptr = false, ptr_const = false;
+        };
+        Vec<ExcType> exc_types;
+        struct CallableEntry {
+            Func* mgr_fn = nullptr;
+            i64 local_neg_id = 0;
+            bool is_inline = false;
+        };
+        Vec<CallableEntry> callables;
+        struct CallableInvoke {
+            String wrap_key;
+            Func* invoke_fn = nullptr;
+            i64 local_neg_id = 0;
+        };
+        Vec<CallableInvoke> callable_invokes;
+        Vec<Pair<u32, Func*>> tu_inits;
+        Func* tu_tls_fini = nullptr;
+        String fallback_reason;
+    };
+    Unique<IRLinkData> ir_link;
 };
 
 String ubsan_type_name(const Type* t, bool cxx);

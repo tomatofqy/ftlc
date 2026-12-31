@@ -246,7 +246,7 @@ Program Parser::run() {
     finish_gates();
     if (!fp_cast_sites_.empty()) [[unlikely]]
         warn_fp_casts();
-    if (global_init_ && !global_init_->body->list().empty() && prog_.main) {
+    if (global_init_ && !global_init_->body->list().empty() && prog_.main && !parse_setup.ir_unit_mode) {
         Stmt* b = mk_stmt(StmtKind::Block, prog_.main->loc);
         Stmt* init = expr_stmt(call(global_init_, {}, prog_.main->loc), prog_.main->loc);
         if (prog_.main == statics_main_) {
@@ -272,7 +272,505 @@ Program Parser::run() {
     prog_.fn_ids = first_func_id + i64(func_by_id_.size()) - 1;
     prog_.first_fn_id = first_func_id;
     prog_.fn_by_id = func_by_id_;
+    if (prog_.ir_link) build_ir_link_data();
     return std::move(prog_);
+}
+
+void Parser::build_ir_link_data() {
+    auto& d = *prog_.ir_link;
+    // Detect exotic constructs not yet supported in FTLC-IR1 -> safe fallback to source-merge.
+    if (prog_.has_coroutines) { d.fallback_reason = "coroutines"; return; }
+    if (!prog_.asm_refs.empty() || !prog_.asm_defs.empty() || !prog_.asm_undefs.empty()) {
+        d.fallback_reason = "inline-asm-symbol-refs";
+        return;
+    }
+    if (!prog_.host_names.empty() || !prog_.callbacks.empty()) { d.fallback_reason = "host-callbacks"; return; }
+    for (Type* c : poly_classes_)
+        if (c->sd->has_objects && c->sd->poly_repeat) {
+            d.fallback_reason = "multi-sub-class-ids";
+            return;
+        }
+    for (const SubId& s : sub_ids_)
+        if (s.cls && s.cls->sd && s.cls->sd->has_objects) {
+            d.fallback_reason = "multi-sub-class-ids";
+            return;
+        }
+
+    auto is_backend_rt_sym = [](StringView n) -> bool {
+        return n == "main" || n == "_start" || n == "__stack_chk_fail"
+            || n == "__ftl_exit" || n == "__ftl_ssp_init" || n == "__ftl_glibc_bridge_start"
+            || n == "__ftl_glibc_bridge_thread_main" || n == "__ftl_thread_main"
+            || n == "__ftl_sig_dispatch" || n == "__ftl_host_sigmask"
+            || n == "__ftl_tls_fini" || n == "__ftl_pure_virtual"
+            || n == "__ftl_null_call" || n == "__ftl_foreign_bad_call";
+    };
+    auto fn_link_sym = [&](const Func* f) -> String {
+        StringView n = interner().name(f->name);
+        if (f->extern_c)
+            if (usize p = n.rfind("::"); p != StringView::npos) n.remove_prefix(p + 2);
+        if (!cxx() || f->c_linkage || f->extern_c || f->c_runtime || is_backend_rt_sym(n))
+            return String(n);
+        String s;
+        if (f->cls) {
+            s = type_key(f->cls) + "::";
+        } else if (f->ns && n.find("::") == StringView::npos) {
+            s = ns_qual_name(f->ns, 0);
+        }
+        s += Types::signature(f);
+        if (f->const_method) s += " const";
+        if (f->vol_method) s += " volatile";
+        if (f->ref_qual == 1) s += " &";
+        else if (f->ref_qual == 2) s += " &&";
+        if (auto it = inst_key_cache_.find(f); it != inst_key_cache_.end()) s += "<" + it->second + ">";
+        if ((f->tmpl_inst || f->runtime) && f->ty && f->ty->base) s += " -> " + Types::str(f->ty->base);
+        return s;
+    };
+
+    auto fn_is_internal = [&](const Func* f) -> bool {
+        if (f == global_init_ || f == tls_lazy_ || f == statics_main_) return true;
+        if (f->attrs & FnAttr::Internal) return true;
+        if (f->cls && (f->cls->sd->local_class || ns_is_internal(f->cls->sd->ns))) return true;
+        if (ns_is_internal(f->ns)) return true;
+        return false;
+    };
+
+    // 1. Classify all functions.
+    UnorderedSet<const Func*> disp_set;
+    for (const auto& [key, rec] : fp_dispatchers_) {
+        disp_set.insert(rec.fn);
+        auto& fi = d.func_info[rec.fn];
+        fi.link_sym = key;
+        fi.kind = 7; // Dispatcher
+        fi.disp_kind = rec.wrapper ? 2 : 1; // FpWrap / FpPtr
+        fi.disp_key = rec.wrapper ? wrap_key(rec.fty) : sig_key(rec.fty);
+        if (rec.wrapper) {
+            Type plain = *rec.fty;
+            plain.fn_const = false;
+            plain.mref = 0;
+            fi.aux_key = sig_key(&plain);
+        }
+        fi.fp_noproto = rec.noproto;
+        fi.fp_can_wide = !rec.wrapper && !rec.noproto && !rec.fty->variadic && fp_words(rec.fty);
+    }
+    for (int sse = 0; sse < 2; ++sse) {
+        if (!fp_wide_[sse]) continue;
+        disp_set.insert(fp_wide_[sse]);
+        auto& fi = d.func_info[fp_wide_[sse]];
+        fi.link_sym = sse ? "__ftl_fp_wide_f" : "__ftl_fp_wide_i";
+        fi.kind = 7; // Dispatcher
+        fi.disp_kind = 8; // FpWide
+        fi.disp_key = sse ? "f" : "i";
+    }
+    for (auto& [t, f] : dsize_funcs_) {
+        disp_set.insert(f);
+        auto& fi = d.func_info[f];
+        String tk = type_key(t);
+        fi.link_sym = "__ftl_dsize$" + tk;
+        fi.kind = 7;
+        fi.disp_kind = 9; // DynSize
+        fi.disp_key = tk;
+        fi.cid_offset = t->size;
+    }
+    for (auto& [t, f] : ddel_funcs_) {
+        disp_set.insert(f);
+        auto& fi = d.func_info[f];
+        String tk = type_key(t);
+        fi.link_sym = "__ftl_ddel$" + tk;
+        fi.kind = 7;
+        fi.disp_kind = 10; // DynDel
+        fi.disp_key = tk;
+    }
+    for (auto& [t, f] : mdel_funcs_) {
+        disp_set.insert(f);
+        auto& fi = d.func_info[f];
+        String tk = type_key(t);
+        fi.link_sym = "__ftl_mdel$" + tk;
+        fi.kind = 7;
+        fi.disp_kind = 11; // MemDel
+        fi.disp_key = tk;
+        fi.cid_offset = t->align;
+    }
+    for (Func* vf : dispatch_order_) {
+        Func* df = dispatchers_[vf];
+        if (!df) continue;
+        disp_set.insert(df);
+        auto& fi = d.func_info[df];
+        String vkey = type_key(vf->cls) + "::" + fn_link_sym(vf);
+        fi.link_sym = "__ftl_vcall$" + vkey;
+        fi.kind = 7; // Dispatcher
+        fi.disp_kind = 3; // Virtual
+        fi.disp_key = vkey;
+        fi.aux_key = type_key(vf->cls);
+        fi.cid_offset = vf->cls->sd->cid_offset;
+        fi.self_param = u8(vf->hidden ? vf->hidden - 1 : 0);
+        fi.is_pure = vf->is_pure;
+        fi.default_fn = vf->is_pure ? nullptr : vf;
+    }
+    for (const DynamicCastOffset& dc : dynamic_cast_offsets_) {
+        disp_set.insert(dc.f);
+        auto& fi = d.func_info[dc.f];
+        String fk = type_key(dc.from), tk = dc.target ? type_key(dc.target) : String();
+        fi.link_sym = "__ftl_dcoff$" + fk + "->" + tk;
+        fi.kind = 7; // Dispatcher
+        fi.disp_kind = 4; // DynCast
+        fi.disp_key = fk;
+        fi.aux_key = tk;
+    }
+    if (dyn_typeid_) {
+        disp_set.insert(dyn_typeid_);
+        auto& fi = d.func_info[dyn_typeid_];
+        fi.link_sym = "__ftl_dyn_typeid";
+        fi.kind = 7;
+        fi.disp_kind = 5; // DynTypeid
+        fi.disp_key = "__ftl_dyn_typeid";
+    }
+    if (exc_isa_) {
+        disp_set.insert(exc_isa_);
+        auto& fi = d.func_info[exc_isa_];
+        fi.link_sym = "__ftl_exc_isa";
+        fi.kind = 7;
+        fi.disp_kind = 6; // ExcIsa
+        fi.disp_key = "__ftl_exc_isa";
+    }
+    if (exc_free_) {
+        disp_set.insert(exc_free_);
+        auto& fi = d.func_info[exc_free_];
+        fi.link_sym = "__ftl_exc_free";
+        fi.kind = 7;
+        fi.disp_kind = 7; // ExcFree
+        fi.disp_key = "__ftl_exc_free";
+    }
+    if (exc_end_) {
+        auto& fi = d.func_info[exc_end_];
+        fi.link_sym = "__ftl_exc_end";
+        fi.kind = 2; // Comdat
+    }
+    if (throw_point_) {
+        auto& fi = d.func_info[throw_point_];
+        fi.link_sym = "__ftl_throw_point";
+        fi.kind = 2; // Comdat
+    }
+
+    for (Func* f : prog_.funcs) {
+        if (disp_set.contains(f) || d.func_info.contains(f)) continue;
+        auto& fi = d.func_info[f];
+        StringView nm = interner().name(f->name);
+        if (f == prog_.main) {
+            fi.link_sym = "main";
+            fi.kind = 0; // Strong
+            fi.is_main = true;
+            continue;
+        }
+        if (f == runtime_func(HookId::rt_tls_fini)) {
+            if (!tls_objs_.empty()) {
+                fi.link_sym = "__tu_tls_fini";
+                fi.kind = 4; // Internal
+                fi.is_tu_tls_fini = true;
+                d.tu_tls_fini = f;
+            } else {
+                fi.link_sym = "__ftl_tls_fini";
+                fi.kind = 3; // Runtime
+            }
+            continue;
+        }
+        if (f->runtime && !f->user_def) {
+            fi.link_sym = fn_link_sym(f);
+            fi.kind = f->body ? 3 : 5; // Runtime or ExternDecl
+            continue;
+        }
+        if (fn_is_internal(f)) {
+            fi.link_sym = "";
+            fi.kind = 4; // Internal
+            continue;
+        }
+        fi.link_sym = fn_link_sym(f);
+        if (!f->body) {
+            fi.kind = (f->attrs & FnAttr::Weak) ? 6 : 5; // WeakUndef / ExternDecl
+            fi.is_weak_undef = (f->attrs & FnAttr::Weak) != 0;
+        } else if (f->attrs & FnAttr::Weak) {
+            fi.kind = 1; // Weak
+        } else if (f->declared_inline || f->in_class || f->tmpl_inst || f->inline_out_of_class
+                   || f->inline_friend || f->defaulted || f->implicit || f->constexpr_kind >= 2) {
+            fi.kind = 2; // Comdat
+        } else {
+            fi.kind = 0; // Strong
+        }
+    }
+
+    // 2. Record TU global init function (with priority if any).
+    if (global_init_ && !global_init_->body->list().empty()) {
+        u32 prio = 65536;
+        if (!init_prio_code_.empty()) prio = init_prio_code_[0].prio;
+        auto& fi = d.func_info[global_init_];
+        fi.kind = 4; // Internal
+        fi.is_tu_init = true;
+        fi.init_prio = prio;
+        d.tu_inits.push_back({prio, global_init_});
+    }
+
+    // 3. Classify remaining globals (runtime singletons, local statics in Comdat fns, section_vars).
+    UnorderedMap<const Var*, String> sec_of;
+    for (auto [v, s] : prog_.section_vars) sec_of[v] = String(interner().name(s));
+    UnorderedMap<const Func*, u32> local_static_idx;
+    for (const auto& [fn, sym, gv] : fn_statics_) {
+        if (!fn || !gv) continue;
+        auto fit = d.func_info.find(fn);
+        if (fit != d.func_info.end() && fit->second.kind == 2 && !fit->second.link_sym.empty()) {
+            u32 k = local_static_idx[fn]++;
+            String base = fit->second.link_sym + "::" + String(interner().name(sym)) + "#" + std::to_string(k);
+            note_global_link(gv, base, 2);
+            // Find matching ".guard" global right after gv in prog_.globals.
+            String gguard = String(interner().name(gv->name)) + ".guard";
+            for (const Var* pg : prog_.globals)
+                if (pg && interner().name(pg->name) == gguard) {
+                    note_global_link(pg, base + ".guard", 2);
+                    break;
+                }
+        }
+    }
+    for (const Var* g : prog_.globals) {
+        if (!g) continue;
+        StringView gn = interner().name(g->name);
+        if (!d.global_info.contains(g)) {
+            if (gn == "__ftl_exc_active" || gn == "__ftl_exc_obj" || gn == "__ftl_exc_type"
+                || gn == "__ftl_exc_hobj" || gn == "__ftl_exc_htype" || gn == "__ftl_exc_parked"
+                || gn == "__ftl_vb_sub" || gn == "__ftl_static_seq"
+                || gn == "errno" || gn == "stdin" || gn == "stdout" || gn == "stderr"
+                || gn.starts_with("__ftl_typeid<") || gn.starts_with("__start_") || gn.starts_with("__stop_")) {
+                note_global_link(g, String(gn), (gn.starts_with("__start_") || gn.starts_with("__stop_")) ? 5 : 2);
+            } else {
+                note_global_link(g, "", 4); // Internal
+            }
+        }
+        if (auto sit = sec_of.find(g); sit != sec_of.end()) d.global_info[g].section_name = sit->second;
+    }
+
+    // 4. Function-pointer entries.
+    for (usize k = 0; k < func_by_id_.size(); ++k) {
+        Func* f = same_entity(func_by_id_[k]);
+        i64 lid = first_func_id + i64(k);
+        Type* vt = visible_func_type(f);
+        bool can_w = !vt->variadic && (!f->cls || f->is_static) && !(f->ty->noproto && !f->body) && fp_words(vt);
+        d.fp_entries.push_back({sig_key(vt), f, lid, (f->attrs & FnAttr::Weak) != 0, can_w});
+    }
+
+    // 5. Polymorphic classes metadata (for cross-TU virtual dispatch, dynamic_cast, typeid, dsize/ddel/mdel).
+    static const u32 sym_op_del = interner().intern("operator delete");
+    for (usize pci = 0; pci < poly_classes_.size(); ++pci) {
+        Type* c = poly_classes_[pci];
+        Program::IRLinkData::PolyClass pc;
+        pc.local_cid = c->sd->class_id;
+        pc.type_key = type_key(c);
+        pc.size = c->size;
+        pc.align = c->align;
+        pc.cid_offset = c->sd->cid_offset;
+        pc.has_objects = c->sd->has_objects;
+        if (auto it = class_typeids_.find(c->sd); it != class_typeids_.end() && it->second)
+            pc.type_info_sym = String(interner().name(it->second->name));
+        for (const VBase& v : c->sd->vbases)
+            pc.vbase_regions.push_back({v.offset, max(base_extent(v.ty), 1u), v.ptr_offset});
+
+        auto calc_rebase = [&](Type* from, u32 at, u32 io) -> Program::IRLinkData::RebaseDesc {
+            Program::IRLinkData::RebaseDesc rd;
+            if (c->sd->vbases.empty()) return rd;
+            auto region = [&](u32 o) -> const VBase* {
+                for (const VBase& v : c->sd->vbases)
+                    if (o >= v.offset && o < v.offset + max(base_extent(v.ty), 1u)) return &v;
+                return nullptr;
+            };
+            const VBase* ra = region(at);
+            const VBase* ri = region(io);
+            if (ra == ri) return rd;
+            rd.active = true;
+            rd.from_vbase = ra != nullptr;
+            rd.to_vbase = ri != nullptr;
+            rd.from_cid_off = from->sd->cid_offset;
+            rd.from_at = at;
+            rd.to_ptr_off = ri ? ri->ptr_offset : 0;
+            rd.to_off = ri ? (io - ri->offset) : io;
+            return rd;
+        };
+
+        // Walk all non-virtual AND virtual bases for dynamic_cast & virtual dispatch.
+        Vec<Type*> seen_bases;
+        auto add_base = [&](Type* bt) {
+            if (!bt || !bt->is_struct() || contains(seen_bases, bt)) return;
+            seen_bases.push_back(bt);
+            u32 off = 0;
+            is_base_of(bt, c, &off);
+            bool amb = base_subobjects(bt, c) != 1;
+            bool pub = !amb && public_base(bt, c);
+            pc.bases.push_back({type_key(bt), off, bt->sd->cid_offset, pub, amb});
+        };
+        auto walk_bases = [&](auto& self, Type* cur) -> void {
+            for (const BaseSpec& b : cur->sd->bases) {
+                if (b.is_virtual || !b.ty || !b.ty->is_struct()) continue;
+                add_base(b.ty);
+                self(self, b.ty);
+            }
+        };
+        walk_bases(walk_bases, c);
+        for (const VBase& v : c->sd->vbases) {
+            add_base(v.ty);
+            walk_bases(walk_bases, v.ty);
+        }
+
+        // Emit virtual override entries & custom delete helpers for every concrete polymorphic class!
+        if (pc.has_objects) {
+            Vec<Type*> hier{c};
+            for (Type* b : seen_bases) hier.push_back(b);
+            UnorderedSet<String> emitted_vkeys;
+            for (Type* b : hier) {
+                for (Func* vf : b->sd->vtable) {
+                    if (!vf || !vf->cls) continue;
+                    String vkey = type_key(vf->cls) + "::" + fn_link_sym(vf);
+                    if (!emitted_vkeys.insert(vkey).second) continue;
+                    Func* impl = final_overrider(c, vf);
+                    if (!impl || impl->is_pure) continue;
+                    use(impl);
+                    u32 off_f = 0, off_i = 0;
+                    if (c->sd != vf->cls->sd) is_base_of(vf->cls, c, &off_f);
+                    if (c->sd != impl->cls->sd) is_base_of(impl->cls, c, &off_i);
+                    i64 covar_delta = 0;
+                    bool covar_ptr = false;
+                    Type* rt = vf->ty->base;
+                    Type* ct = impl->ty->base;
+                    if ((rt->kind == TypeKind::Ptr || rt->kind == TypeKind::Ref) && ct->kind == rt->kind
+                        && ct->base && rt->base && ct->base->is_struct() && rt->base->is_struct()
+                        && ct->base->sd != rt->base->sd) {
+                        u32 coff = 0;
+                        if (is_base_of(rt->base, ct->base, &coff)) {
+                            covar_delta = i64(coff);
+                            covar_ptr = rt->kind == TypeKind::Ptr;
+                        }
+                    }
+                    auto rd = calc_rebase(vf->cls, off_f, off_i);
+                    pc.voverrides.push_back({vkey, impl, i64(off_i) - i64(off_f), covar_delta, rd, covar_ptr});
+                }
+            }
+
+            // Synthesize destroying-delete or custom/over-aligned member-delete helper if needed.
+            Type* dtag = nullptr;
+            if (Func* dd = destroying_delete_of(c, &dtag)) {
+                Type* want = dd->ty->params[0];
+                Type* wb = want->is_ptr() && want->base->is_struct() && want->base->sd != c->sd ? want->base : nullptr;
+                if (!wb || (base_subobjects(wb, c) == 1 && public_base(wb, c))) {
+                    use(dd);
+                    Func* dh = internal_func(interner().intern("__ftl_ddel_arm." + std::to_string(pci)),
+                                             void_type, {ptr(void_type)});
+                    Override in_dh(fn_, dh);
+                    Expr* obj = cast(var_node(dh->params[0], dh->params[0]->ty, SrcLoc{}), ptr(c));
+                    if (wb) obj = upcast(obj, wb);
+                    dh->body = block_of({expr_stmt(destroying_call(dd, dtag, c, obj, SrcLoc{}), SrcLoc{})}, SrcLoc{});
+                    d.func_info[dh].kind = 4; // Internal
+                    pc.ddel_fn = dh;
+                }
+            } else {
+                Vec<Func*> mc;
+                collect_methods(c, sym_op_del, mc);
+                bool custom_del = !mc.empty() || c->align > 16;
+                if (custom_del && !(mc.size() > 1 && c->sd->bases.size() > 1 && ambiguous_method(c, sym_op_del, mc).first)) {
+                    for (Func* m : mc) use(m);
+                    Func* mh = internal_func(interner().intern("__ftl_mdel_arm." + std::to_string(pci)),
+                                             void_type, {ptr(void_type), ulong_type});
+                    Override in_mh(fn_, mh);
+                    Expr* rel = class_release(c, var_node(mh->params[0], mh->params[0]->ty, SrcLoc{}),
+                                              var_node(mh->params[1], ulong_type, SrcLoc{}), false, false, SrcLoc{});
+                    mh->body = block_of({expr_stmt(rel, SrcLoc{})}, SrcLoc{});
+                    d.func_info[mh].kind = 4; // Internal
+                    pc.mdel_fn = mh;
+                }
+            }
+        }
+        d.poly_classes.push_back(std::move(pc));
+    }
+    drain_lazy();
+
+    // 6. Exception types metadata (with per-type dtor wrapper if non-trivial).
+    for (usize a = 0; a < exc_types_.size(); ++a) {
+        Type* t = exc_types_[a];
+        Program::IRLinkData::ExcType et;
+        et.local_id = i32(a) + 1;
+        et.type_key = type_key(t);
+        et.header_size = t->align > 16 ? t->align : 16;
+        et.is_ptr = t->is_ptr() && !t->nullp && !t->mem_of;
+        et.is_void_ptr = et.is_ptr && t->base && t->base->kind == TypeKind::Void;
+        et.ptr_const = et.is_ptr && (t->pcv & Type::cv_const);
+        et.dtor = nullptr;
+        if (t->is_owning() || (t->is_struct() && full_dtor(t))) {
+            Func* dt = internal_func(interner().intern("__ftl_exc_dtor." + std::to_string(a)), void_type, {long_type});
+            Override in_dt(fn_, dt);
+            dt->body = block_of({expr_stmt(destroy_any(deref(cast(var_ref(dt->params[0], SrcLoc{}), ptr(t)), SrcLoc{})), SrcLoc{})}, SrcLoc{});
+            d.func_info[dt].kind = 4; // Internal
+            et.dtor = dt;
+        }
+        // Record all catchable base classes (value catch or class-ptr catch).
+        if (t->is_struct()) {
+            Vec<Type*> seen_b;
+            auto walk_eb = [&](auto& self, Type* cur) -> void {
+                for (const BaseSpec& b : cur->sd->bases) {
+                    if (!b.ty || !b.ty->is_struct() || contains(seen_b, b.ty)) continue;
+                    seen_b.push_back(b.ty);
+                    if (catchable_base(b.ty, t)) {
+                        u32 off = 0;
+                        if (!is_base_of(b.ty, t, &off)) lib_base_of(b.ty, t, &off);
+                        et.catchable_bases.push_back({type_key(b.ty), i64(off) + 1});
+                    }
+                    self(self, b.ty);
+                }
+            };
+            walk_eb(walk_eb, t);
+        } else if (et.is_ptr && t->base && t->base->is_struct()) {
+            Vec<Type*> seen_b;
+            auto walk_pb = [&](auto& self, Type* cur) -> void {
+                for (const BaseSpec& b : cur->sd->bases) {
+                    if (!b.ty || !b.ty->is_struct() || contains(seen_b, b.ty)) continue;
+                    seen_b.push_back(b.ty);
+                    if (catchable_base(b.ty, t->base)) {
+                        u32 off = 0;
+                        if (!is_base_of(b.ty, t->base, &off)) lib_base_of(b.ty, t->base, &off);
+                        Type* pb = ptr(b.ty);
+                        pb->pcv = t->pcv;
+                        et.catchable_bases.push_back({type_key(pb), i64(off) + 1});
+                        Type* pbc = ptr(b.ty);
+                        pbc->pcv = u8(t->pcv | Type::cv_const);
+                        if (pbc->pcv != pb->pcv) et.catchable_bases.push_back({type_key(pbc), i64(off) + 1});
+                    }
+                    self(self, b.ty);
+                }
+            };
+            walk_pb(walk_pb, t->base);
+        }
+        d.exc_types.push_back(std::move(et));
+    }
+    build_ir_callables();
+    drain_lazy();
+
+    // Classify any functions materialized during steps 5-6 (lazy virtual overrides, exc dtors, callables).
+    for (Func* f : prog_.funcs) {
+        if (disp_set.contains(f) || d.func_info.contains(f)) continue;
+        auto& fi = d.func_info[f];
+        if (f->runtime && !f->user_def) {
+            fi.link_sym = fn_link_sym(f);
+            fi.kind = f->body ? 3 : 5;
+        } else if (fn_is_internal(f)) {
+            fi.link_sym = "";
+            fi.kind = 4;
+        } else {
+            fi.link_sym = fn_link_sym(f);
+            if (!f->body) {
+                fi.kind = (f->attrs & FnAttr::Weak) ? 6 : 5;
+                fi.is_weak_undef = (f->attrs & FnAttr::Weak) != 0;
+            } else if (f->attrs & FnAttr::Weak) {
+                fi.kind = 1;
+            } else if (f->declared_inline || f->in_class || f->tmpl_inst || f->inline_out_of_class
+                       || f->inline_friend || f->defaulted || f->implicit || f->constexpr_kind >= 2) {
+                fi.kind = 2;
+            } else {
+                fi.kind = 0;
+            }
+        }
+    }
 }
 
 bool Parser::asm_impossible_now(Expr* e) const {

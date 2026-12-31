@@ -681,7 +681,37 @@ class Parser : TokenCursor, ParseState, SoftState {
         auto_ref_ret_->kind = TypeKind::Void;
         decltype_auto_ret_ = arena().make<Type>();
         decltype_auto_ret_->kind = TypeKind::Void;
+        if (parse_setup.ir_unit_mode) prog_.ir_link = std::make_unique<Program::IRLinkData>();
     }
+
+    Expr* tag_id_expr(Expr* e, u8 kind, i64 local_id) {
+        if (prog_.ir_link && e) prog_.ir_link->expr_relocs[e] = {kind, local_id};
+        return e;
+    }
+    String ns_qual_name(u32 ns, u32 sym) const {
+        Vec<StringView> parts;
+        for (u32 n = ns; n; n = nss_[n].parent) {
+            if (nss_[n].sym) parts.push_back(interner().name(nss_[n].sym));
+            else parts.push_back("(anon)");
+        }
+        String r;
+        for (usize i = parts.size(); i-- > 0;) r += String(parts[i]) + "::";
+        if (sym) r += interner().name(sym);
+        return r;
+    }
+    bool ns_is_internal(u32 ns) const {
+        for (u32 n = ns; n; n = nss_[n].parent)
+            if (nss_[n].sym == 0 || interner().name(nss_[n].sym).starts_with("(tu")) return true;
+        return false;
+    }
+    void note_global_link(const Var* g, String sym, u8 kind) {
+        if (!prog_.ir_link || !g) return;
+        auto& info = prog_.ir_link->global_info[g];
+        info.link_sym = std::move(sym);
+        info.kind = kind;
+    }
+    void build_ir_link_data();
+    void build_ir_callables();
 
     Program run();
 

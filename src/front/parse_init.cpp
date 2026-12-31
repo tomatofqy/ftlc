@@ -721,6 +721,19 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
 
 bool Parser::write_scalar(Var* g, Type* ty, Expr* e, u32 off) {
     u8* at = g->data().data() + off;
+    if (prog_.ir_link && !ty->is_float()) {
+        const Expr* base_e = e;
+        while (base_e->kind == ExprKind::Cast) base_e = base_e->a;
+        if (base_e->kind == ExprKind::Int) {
+            if (auto it = prog_.ir_link->expr_relocs.find(base_e); it != prog_.ir_link->expr_relocs.end()) {
+                prog_.ir_link->global_id_relocs.push_back(
+                    {g, off, u8(ty->size), it->second.first, it->second.second}
+                );
+                std::memcpy(at, &base_e->ival, ty->size);
+                return true;
+            }
+        }
+    }
     if (e->kind == ExprKind::Int && !ty->is_float()) return std::memcpy(at, &e->ival, ty->size), true;
     if (e->kind == ExprKind::Float) return write_float_const(at, ty->is_float() ? ty : e->ty, e->fval), true;
     ConstVal c = const_value(e);

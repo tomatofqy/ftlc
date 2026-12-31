@@ -189,7 +189,7 @@ Expr* Parser::throw_expr(SrcLoc loc) {
         seq = comma(seq, el ? el : t->is_class() ? copy_into(obj, e, loc, true) : copy_owning(obj, e, loc, true));
         seq = comma(seq, assign(var_ref(exc_obj_, loc), cast(var_ref(p, loc), ptr(void_type))));
         thrown = exc_type_id(t);
-        seq = comma(seq, assign(var_ref(exc_type_, loc), int_lit(thrown, int_type, loc)));
+        seq = comma(seq, assign(var_ref(exc_type_, loc), tag_id_expr(int_lit(thrown, int_type, loc), 2, thrown)));
     }
     if (!thrown) {
         Expr* none = bin(ExprKind::Eq, int_type, cast(var_ref(exc_hobj_, loc), long_type), int_lit(0, long_type));
@@ -303,7 +303,7 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
             int caught = exc_type_id(base);
             caught_types_.push_back(caught);
             h->expr = bin(ExprKind::Ne, int_type,
-                call(exc_isa_, {var_ref(exc_type_, hl), int_lit(caught, int_type, hl)}, hl), int_lit(0, long_type));
+                call(exc_isa_, {var_ref(exc_type_, hl), tag_id_expr(int_lit(caught, int_type, hl), 2, caught)}, hl), int_lit(0, long_type));
             no_exc_check_ = saved2;
             if (name) {
                 Expr* objp = cast(var_ref(exc_obj_, hl), ptr(base));
@@ -311,7 +311,7 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
                     Var* pv = new_temp(long_type, hl);
                     Var* k = new_temp(long_type, hl);
                     Expr* raw = comma(assign(var_ref(pv, hl), deref(cast(var_ref(exc_obj_, hl), ptr(long_type)), hl)),
-                                      assign(var_ref(k, hl), call(exc_isa_, {var_ref(exc_type_, hl), int_lit(caught, int_type, hl)}, hl)));
+                                      assign(var_ref(k, hl), call(exc_isa_, {var_ref(exc_type_, hl), tag_id_expr(int_lit(caught, int_type, hl), 2, caught)}, hl)));
                     Expr* at = bin(ExprKind::Add, long_type, var_ref(pv, hl),
                                    bin(ExprKind::Sub, long_type, var_ref(k, hl), int_lit(1, long_type, hl)));
                     auto code = [&] { return bin(ExprKind::Sub, long_type, int_lit(-1, long_type, hl), var_ref(k, hl)); };
@@ -328,7 +328,7 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
                     objp = cast(
                         bin(ExprKind::Add, long_type, cast(var_ref(exc_obj_, hl), long_type),
                             bin(ExprKind::Sub, long_type,
-                                call(exc_isa_, {var_ref(exc_type_, hl), int_lit(caught, int_type, hl)}, hl),
+                                call(exc_isa_, {var_ref(exc_type_, hl), tag_id_expr(int_lit(caught, int_type, hl), 2, caught)}, hl),
                                 int_lit(1, long_type, hl))),
                         ptr(base)
                     );
@@ -359,8 +359,9 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
                     d->expr = copy_owning(var_ref(v, hl), deref(objp, hl), hl, true);
                     if (base->is_owning()) register_live(v);
                     if (base->mem_of && !base->is_ptr()) {
+                        int np_id = exc_type_id(nullptr_type);
                         Expr* c = bin(ExprKind::Eq, int_type, var_ref(exc_type_, hl),
-                                      int_lit(exc_type_id(nullptr_type), int_type, hl));
+                                      tag_id_expr(int_lit(np_id, int_type, hl), 2, np_id));
                         d->expr = comma(d->expr, when(c, assign(var_ref(v, hl), int_lit(0, nullptr_type, hl)), hl));
                     }
                 }
@@ -529,6 +530,10 @@ static void collect_calls(Expr* e, Vec<Func*>& out, const ThrowFilter& tf) {
 }
 
 void Parser::finish_exceptions() {
+    if (parse_setup.ir_unit_mode && cxx()) {
+        init_exceptions();
+        prog_.has_handlers = true;
+    }
     if (!exc_active_) return;
     for (usize k = 0, a = 0; k < static_objs_.size() || a < exc_types_.size();) {
         for (; k < static_objs_.size(); ++k)
@@ -648,7 +653,7 @@ void Parser::finish_exceptions() {
     Vec<u8> catchable(exc_types_.size() + 1, 1);
     Vec<Expr*> rewritten;
     ThrowFilter tf;
-    if (prog_.uncaught && !catch_all_ && !has_coro_) {
+    if (prog_.uncaught && !catch_all_ && !has_coro_ && !parse_setup.ir_unit_mode) {
         for (usize a = 0; a < exc_types_.size(); ++a) {
             catchable[a + 1] =
                 any_of(caught_types_, [&](int c) { return catches(a, usize(c) - 1); });
@@ -661,6 +666,11 @@ void Parser::finish_exceptions() {
             f->strict_noexcept = false;
             if (f->name == co_destroy && !f->body) f->exc_checks = true;
         }
+    }
+    if (parse_setup.ir_unit_mode && cxx()) {
+        for (Func* f : prog_.funcs)
+            if (!f->is_noexcept && !f->runtime && ((!f->body && !f->extern_c && !f->c_linkage) || f->dispatcher || f->dispatch_of()))
+                f->may_throw = true;
     }
     for (Func* f : asm_calls_out_) f->may_throw |= !f->is_noexcept;
     Vec<Pair<Func*, Vec<Func*>>> graph;

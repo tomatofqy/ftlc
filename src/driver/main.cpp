@@ -287,6 +287,8 @@ struct Options {
     LinkFlags link;
     bool zmm = false;
     bool plugin_trace = false;
+    bool ir_link = true;
+    bool ir_obj = true;
     enum class Pgo : u8 { None, Generate, Use } pgo = Pgo::None;
 };
 
@@ -1034,7 +1036,9 @@ Options parse_args(int argc, char** argv) {
                  || f_switch("strict-overflow", o.link.wrapv, false) || f_switch("rounding-math", o.link.rounding_math)
                  || f_switch("unsigned-char", o.link.unsigned_char) || f_switch("signed-char", o.link.unsigned_char, false)
                  || f_switch("gnu89-inline", o.gnu89_inline)
-                 || f_switch("common", o.link.common)) {
+                 || f_switch("common", o.link.common)
+                 || f_switch("ir-link", o.ir_link)
+                 || f_switch("ir-obj", o.ir_obj)) {
         } else if (a == "-fstack-protector" || a == "-fstack-protector-strong" || a == "-fstack-protector-all"
                    || a == "-fno-stack-protector") {
             ssp_given = true;
@@ -1925,6 +1929,7 @@ struct Unit {
     Vec<Pair<String, String>> macro_prefix_map;
     Vec<String> headers;
     String defs, undefs;
+    String ir;
     bool c_before_c23 = false, gnu89_inline = false, zmm = false;
     u8 contracts = 0;
     u32 quote_count = 0;
@@ -2188,6 +2193,7 @@ String serialize_unit(const Unit& u) {
     put_field(out, "predefs", u.predefs);
     for (const String& h : u.headers) put_field(out, "header", h);
     put_field(out, "defs", u.defs), put_field(out, "undefs", u.undefs);
+    if (!u.ir.empty()) put_field(out, "ir", u.ir);
     put_field(out, "source", u.src);
     return out;
 }
@@ -2240,6 +2246,7 @@ bool deserialize_unit(StringView in, Unit& u) {
         else if (key == "header") u.headers.push_back(std::move(v));
         else if (key == "defs") u.defs = std::move(v), u.summarized = true;
         else if (key == "undefs") u.undefs = std::move(v);
+        else if (key == "ir") u.ir = std::move(v);
     }
     return true;
 }
@@ -2408,14 +2415,16 @@ void read_objects(const char* path, Vec<Unit>& units, bool runtime = false) {
                 Ftl::target_name().c_str()
             );
         static UnorderedMap<String, u64> hashes;
-        for (const String& h : u.headers) {
-            String file = h.substr(h.find(' ') + 1);
-            auto [it, fresh] = hashes.try_emplace(file, 0);
-            if (fresh && !file_exists(file))
-                Ftl::fatal("'%s' was compiled with '%s', which is gone: compile it again", what.c_str(), file.c_str());
-            if (fresh) it->second = Ftl::fnv1a(read_file(file.c_str()));
-            if (std::strtoull(h.c_str(), nullptr, 16) != it->second)
-                Ftl::fatal("'%s' changed after '%s' was compiled: compile it again", file.c_str(), what.c_str());
+        if (u.ir.empty() || !Ftl::IR::ir_unit_usable(u.ir)) {
+            for (const String& h : u.headers) {
+                String file = h.substr(h.find(' ') + 1);
+                auto [it, fresh] = hashes.try_emplace(file, 0);
+                if (fresh && !file_exists(file))
+                    Ftl::fatal("'%s' was compiled with '%s', which is gone: compile it again", what.c_str(), file.c_str());
+                if (fresh) it->second = Ftl::fnv1a(read_file(file.c_str()));
+                if (std::strtoull(h.c_str(), nullptr, 16) != it->second)
+                    Ftl::fatal("'%s' changed after '%s' was compiled: compile it again", file.c_str(), what.c_str());
+            }
         }
         u.member = d.starts_with("!<");
         units.push_back(std::move(u));
@@ -3039,8 +3048,150 @@ static void report_missed_tail_calls(const ThinVec<Ftl::IR::MustTail>& list) {
     if (lift) diag_set_no_warnings(true);
 }
 
+int compile_ir_link(Options& opt, Vec<Unit>& units) {
+    using namespace Ftl;
+    Ftl::loop_stats_on = opt.time_phases;
+    auto stamp = [timed = opt.time_phases || opt.time_json] { return timed ? Clock::now() : Clock::time_point{}; };
+    auto loops = [&opt] { return opt.time_phases ? Ftl::loop_stats() : Ftl::LoopStats{}; };
+    Ftl::LoopStats l0 = loops();
+    auto t0 = stamp();
+    enable_arena_chunk_prefault();
+
+    bool cxx = false;
+    opt.isa = 0;
+    for (const Unit& u : units) {
+        cxx |= u.cxx;
+        if (!opt.level_given) opt.opt_level = max(opt.opt_level, u.opt_level);
+        opt.isa |= u.isa;
+    }
+    set_target_vector_bytes(opt.isa & Avx2 ? 32 : 16);
+    if constexpr (Ftl::target_fma_is_baseline) opt.isa |= Fma;
+    target_isa_bits = opt.isa;
+    target_attr_isa = Ftl::target_is_x64 ? target_attr_isa_x64 : nullptr;
+
+    Vec<StringView> blobs;
+    blobs.reserve(units.size());
+    Vec<String> unit_names;
+    unit_names.reserve(units.size());
+    for (const Unit& u : units) {
+        blobs.push_back(u.ir);
+        unit_names.push_back(u.shown.empty() ? u.path : u.shown);
+    }
+    String fallback;
+    IR::LinkIrOptions li_opts;
+    li_opts.main_optional = opt.assembly || opt.reactor;
+    li_opts.reactor = opt.reactor;
+    li_opts.assembly = opt.assembly;
+    li_opts.unit_names = &unit_names;
+    li_opts.fallback_out = &fallback;
+
+    IR::Module mod;
+    if (!IR::link_ir_units(blobs, li_opts, mod)) {
+        if (opt.time_phases)
+            std::fprintf(stderr, "ftlc: ir-link fallback (%s), using source-merge\n", fallback.c_str());
+        return -1;
+    }
+    auto t3 = stamp();
+    Ftl::LoopStats l3 = loops();
+
+    mod.avx2 = (opt.isa & Avx2) != 0;
+    mod.reactor = opt.reactor;
+    mod.strip = opt.strip;
+    mod.max_memory = opt.max_memory;
+    mod.null_checks = !opt.link.delete_null_checks || (Ftl::sanitize.checks & Ftl::SanNull);
+    mod.zmm = opt.zmm && (opt.isa & Avx512);
+    mod.avx512 = (opt.isa & Avx512) != 0;
+    mod.popcnt = (opt.isa & Popcnt) != 0 || Ftl::target_popcnt_is_baseline;
+    Ftl::popcnt_insn = mod.popcnt;
+    mod.isa = opt.isa | (mod.popcnt ? Popcnt : 0);
+    mod.fma = (opt.isa & Fma) != 0;
+
+    Backend::CodegenOptions co;
+    co.optimize = opt.opt_level > 0;
+    co.isa = opt.isa;
+    co.debug = opt.link.debug, co.input = opt.input, co.cxx = cxx;
+    co.symbols = opt.assembly;
+    co.stack_protector = Ftl::stack_protector;
+    co.frame_pointer = opt.link.frame_pointer;
+    co.pie = opt.link.pie && !opt.link.glibc_bridge;
+    Backend::Executable exe(co);
+    static Backend::FuncMemo memo;
+    if (Ftl::target_is_x64 && !opt.emit_ir && !co.debug && !co.symbols && !debug_env().syms) {
+#if defined(FTL_ARCH_X64)
+        exe.copies = true;
+#endif
+        memo.init();
+        Backend::func_memo = &memo;
+        bool pack = Backend::func_code_cache && opt.opt_level > 0;
+        exe.memo_on = memo.image || !memo.record.empty() || !memo.disk.empty() || pack;
+        exe.memo_all = !memo.disk.empty() || pack;
+    }
+    IR::optimize(mod, opt.opt_level, &exe);
+    if (diag_errors()) diag_finish();
+    auto t4 = stamp();
+    Ftl::LoopStats l4 = loops();
+
+    if (cache_session) cache_session->inputs_done();
+    String exe_bytes;
+    if (cache_session) Ftl::output_copy = &exe_bytes;
+    exe.write(opt.output.c_str());
+    Ftl::output_copy = nullptr;
+    if (cache_session) cache_session->wrote('x', opt.output, std::move(exe_bytes));
+
+    auto t5 = stamp();
+    Ftl::LoopStats l5 = loops();
+    if (opt.time_json) {
+        auto s = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<f64>(b - a).count(); };
+        std::fprintf(
+            stderr, "{\"lex\": 0.0, \"parse\": 0.0, \"ir_link\": %.6f, \"optimize\": %.6f, \"codegen\": %.6f, \"total\": %.6f}\n",
+            s(t0, t3), s(t3, t4), s(t4, t5), s(t0, t5)
+        );
+    }
+    if (opt.time_phases) {
+        auto us = [](Clock::time_point a, Clock::time_point b) {
+            return std::chrono::duration<f64, std::micro>(b - a).count();
+        };
+        f64 total = us(t0, t5);
+        std::fprintf(stderr, "ftlc --time  %s, -O%s, FTLC-IR1 parallel link (%zu units)\n",
+                     opt.input, opt.opt_level == 2 ? "s" : opt.opt_level ? "3" : "0", units.size());
+        struct Phase { const char* name; f64 t; Ftl::LoopStats a, b; } phases[] = {
+            {"ir-load + link", us(t0, t3), l0, l3},
+            {"optimize + codegen", us(t3, t4), l3, l4},
+            {"write object", us(t4, t5), l4, l5}
+        };
+        for (const Phase& p : phases) {
+            f64 frac = total > 0 ? p.t / total : 0;
+            std::fprintf(stderr, "  %-18s %9.1f us  %5.1f%%\n", p.name, p.t, frac * 100);
+        }
+        std::fprintf(stderr, "  %-18s %9.1f us\n", "total", total);
+    }
+    diag_summary();
+    if (skip_teardown && !cache_session && !std::getenv("FTLC_PROFILE")) {
+        std::fflush(nullptr);
+        _exit(0);
+    }
+    return 0;
+}
+
 int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<Unit>* front_units = object && units && units->size() == 1 ? nullptr : units;
+    if (front_units && !object && !opt.preprocess && !opt.syntax_only && opt.ir_link && !opt.link.debug
+        && opt.pgo == Options::Pgo::None && opt.facts.empty() && !opt.emit_ir && !opt.assembly && !units->empty()) {
+        bool all_ir = true;
+        String first_why;
+        for (const Unit& u : *units) {
+            if (u.ir.empty() || !Ftl::IR::ir_unit_usable(u.ir, &first_why)) {
+                all_ir = false;
+                break;
+            }
+        }
+        if (all_ir) {
+            int rc = compile_ir_link(opt, *units);
+            if (rc >= 0) return rc;
+        } else if (opt.time_phases && !first_why.empty()) {
+            std::fprintf(stderr, "ftlc: ir-link skipped (%s), using source-merge\n", first_why.c_str());
+        }
+    }
     using namespace Ftl;
     Ftl::loop_stats_on = opt.time_phases;
     auto stamp = [timed = opt.time_phases || opt.time_json] { return timed ? Clock::now() : Clock::time_point{}; };
@@ -3370,7 +3521,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
     parse_setup.main_optional = opt.assembly || object || opt.reactor;
+    parse_setup.ir_unit_mode = object && opt.ir_obj && !opt.syntax_only && opt.pgo == Options::Pgo::None && !opt.link.debug;
     Program prog = parse(lx, user_start, cxx);
+    parse_setup.ir_unit_mode = false;
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
     Vec<Token>().swap(lx.tokens);
@@ -3413,6 +3566,24 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     u.headers.push_back(hex + canonical_path(h));
                 }
         link_summary(prog, cxx, u);
+        if (opt.ir_obj && prog.ir_link) {
+            IR::LowerOptions lo;
+            lo.lifetime_marks = opt.opt_level > 0;
+            lo.strict_aliasing = opt.link.strict_aliasing && !lx.may_alias;
+            lo.debug = false;
+            lo.call_scan = opt.opt_level == 0;
+            lo.nonnull = opt.opt_level >= 2 && !sanitize.checks && opt.link.delete_null_checks;
+            lo.link = false;
+            lo.unit_mode = true;
+            IR::UnitMeta um;
+            Vec<IR::Function*> all_funcs;
+            Vec<IR::UndefinedUse> unused_undefs;
+            lo.undefined = &unused_undefs;
+            lo.unit_meta = &um;
+            lo.unit_all_funcs = &all_funcs;
+            IR::Module mod = IR::lower(prog, lo);
+            u.ir = IR::serialize_ir_unit(mod, all_funcs, um);
+        }
         String obj = Ftl::Backend::object_file(serialize_unit(u));
         write_whole(object, obj);
         if (cache_session) cache_session->wrote('f', object, std::move(obj));

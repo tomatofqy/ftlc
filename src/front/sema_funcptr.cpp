@@ -148,7 +148,7 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
             return cast(var_ref(g, loc), ptr(vt));
         }
     }
-    return int_lit(id, ptr(vt), loc);
+    return tag_id_expr(int_lit(id, ptr(vt), loc), 0, id);
 }
 
 Func* Parser::overload_for(Func* head, Type* fty) {
@@ -634,7 +634,8 @@ Expr* Parser::member_fn_pointer(Func* f, Type* cls, SrcLoc loc) {
     use(f);
     Func* target = f->is_virtual ? dispatcher_of(f) : f;
     Type* mt = member_fn_type(f, cls);
-    return int_lit(func_id(target, mt->base), mt, loc);
+    i64 mid = func_id(target, mt->base);
+    return tag_id_expr(int_lit(mid, mt, loc), 0, mid);
 }
 Type* Parser::member_fn_type(Func* f, Type* cls) {
     Type* mft = own_fn_type(f);
@@ -1268,6 +1269,7 @@ Expr* Parser::assign_function(Expr* obj, Expr* c, SrcLoc loc, Expr* made) {
         }
         if (is_rvalue(c)) c->xvalue = true;
         id = int_lit(-cid, long_type, loc);
+        tag_id_expr(id, 3, -cid);
         if (inline_bits) {
             Var* tmp = new_temp(array(long_type, 2), loc);
             Expr* make = copy_into(un(ExprKind::Deref, cls, cast(addr_of(var_ref(tmp, loc)), ptr(cls))), c, loc, true);
@@ -2347,6 +2349,135 @@ bool Parser::build_fn_dispatchers() {
         d->body = outer;
     }
     return changed;
+}
+
+void Parser::build_ir_callables() {
+    if (!prog_.ir_link) return;
+    auto& ld = *prog_.ir_link;
+    SrcLoc loc{};
+    if (callable_mgr_) {
+        auto& fi = ld.func_info[callable_mgr_];
+        fi.link_sym = "__ftl_callable_manage";
+        fi.kind = 7; // Dispatcher
+        fi.disp_kind = 12; // CallableMgr
+        fi.disp_key = "__ftl_callable_manage";
+    }
+    // Synthesize per-callable manager helper (void* obj, int op) -> void*.
+    for (usize ci = 0; ci < callables_.size(); ++ci) {
+        Type* c = callables_[ci];
+        i64 neg_id = -callable_ids_[c->sd];
+        bool inl = inline_callable(c);
+        Func* h = internal_func(interner().intern("__ftl_call_mgr_arm." + std::to_string(ci)),
+                                ptr(void_type), {ptr(void_type), int_type});
+        Override in_h(fn_, h);
+        auto obj = [&] { return un(ExprKind::Deref, c, cast(var_ref(h->params[0], loc), ptr(c))); };
+        auto op_is = [&](int k) {
+            return bin(ExprKind::Eq, cmp_type(), var_ref(h->params[1], loc), int_lit(k, int_type, loc));
+        };
+        Expr* clone = int_lit(0, ptr(void_type), loc);
+        if (inl) clone = var_ref(h->params[0], loc);
+        else if (copyable_class(c)) clone = heap_copy(c, obj(), loc);
+        Expr* kill = int_lit(0, ptr(void_type), loc);
+        if (!inl)
+            kill = comma(comma(destroy(obj(), false), rt_call("free", {var_ref(h->params[0], loc)}, loc)),
+                         int_lit(0, ptr(void_type), loc));
+        Expr* addr = var_ref(h->params[0], loc);
+        if (!inl) addr = un(ExprKind::Deref, ptr(void_type), cast(addr, ptr(ptr(void_type))));
+        Expr* type = int_lit(0, ptr(void_type), loc);
+        const Entry* ti = std_entry(interner().intern("type_info"));
+        if (ti && ti->kind == EntryKind::Type && static_cast<Type*>(ti->p)->sd->complete) {
+            Type* shown = c;
+            if (c->sd->fields.size() == 1 && interner().name(c->sd->fields[0].name) == "__ftl_target")
+                shown = c->sd->fields[0].ty;
+            type = cast(addr_of(typeid_object(shown, loc)), ptr(void_type));
+        }
+        Expr* third = cond_of({ptr(void_type), op_is(3), addr, type}, loc);
+        Expr* inner = cond_of({ptr(void_type), op_is(1), kill, third}, loc);
+        Expr* outer = cond_of({ptr(void_type), op_is(0), clone, inner}, loc);
+        h->body = block_of({return_of(outer, loc)}, loc);
+        ld.func_info[h].kind = 4; // Internal
+        ld.callables.push_back({h, neg_id, inl});
+    }
+
+    // Synthesize per-(wrapper_key, callable) invocation helper matching FpWrap's params minus id!
+    usize inv_seq = 0;
+    for (auto& [key, info] : fp_dispatchers_) {
+        if (!info.wrapper) continue;
+        String wk = wrap_key(info.fty);
+        auto uit = wrapper_users_.find(wk);
+        if (uit == wrapper_users_.end() || uit->second.empty()) continue;
+        Func* d = info.fn;
+        bool sret = info.fty->base->is_aggregate();
+        usize first = (sret ? 1 : 0) + 2;
+        for (Type* c : uit->second) {
+            Vec<Type*> hps;
+            for (usize i = 0; i < d->params.size(); ++i)
+                if (i != d->fp_id) hps.push_back(d->params[i]->ty);
+            Type* hret = d->ty->base;
+            Func* h = internal_func(interner().intern("__ftl_call_inv." + std::to_string(inv_seq++)), hret, hps);
+            h->hidden = sret ? 1 : 0;
+            Override in_h(fn_, h);
+            Override keep_ret(ret_slot_, ret_slot_);
+            Stmt* body = mk_stmt(StmtKind::Block, loc);
+            // Map d's param index -> h's param index (shifted by -1 after d->fp_id).
+            auto hparam = [&](usize di) -> Var* { return h->params[di > d->fp_id ? di - 1 : di]; };
+            Expr* obj_e = var_ref(hparam(first - 1), loc);
+            if (!inline_callable(c)) obj_e = un(ExprKind::Deref, ptr(void_type), cast(obj_e, ptr(ptr(void_type))));
+            Vec<Expr*> a;
+            for (usize i = first; i < d->params.size(); ++i) {
+                Var* pv = hparam(i);
+                Expr* ae = var_ref(pv, loc);
+                Type* pt = pv->ty;
+                a.push_back(pt->kind != TypeKind::Ref || pt->copy_in || pt->rref ? as_xvalue(ae) : ae);
+            }
+            Type* oc = info.fty->fn_const ? Types::qual(c, c->cv | Type::cv_const) : c;
+            Expr* obj = un(ExprKind::Deref, oc, cast(obj_e, ptr(oc)));
+            if (info.fty->mref == 2) obj = as_xvalue(obj);
+            usize tm0 = temps_.size();
+            Expr* call_e = is_function_wrapper(c) ? call_function(obj, a, loc) : method_call(obj, S_operator_call, a, loc);
+            Stmt* r = mk_stmt(StmtKind::Return, loc);
+            if (temps_.size() > tm0 && !sret && info.fty->base->kind != TypeKind::Void) {
+                Type* vt = info.fty->base->kind == TypeKind::Ref ? ptr(info.fty->base->base) : info.fty->base;
+                Var* rv = new_temp(vt, loc);
+                body->list().push_back(expr_stmt(
+                    assign(var_ref(rv, loc), info.fty->base->kind == TypeKind::Ref ? addr_of(call_e) : cast(call_e, vt)), loc));
+                if (Expr* t = flush_temps(tm0)) body->list().push_back(expr_stmt(t, loc));
+                temps_.resize(tm0);
+                r->expr = var_ref(rv, loc);
+                body->list().push_back(r);
+            } else {
+                if (sret) {
+                    Expr* slot = un(ExprKind::Deref, info.fty->base, var_node(hparam(0), hparam(0)->ty, loc));
+                    Vec<Expr*> from{call_e};
+                    if (Type* rt = info.fty->base;
+                        rt->is_class() && !is_rt_scalar(rt) && !(call_e->ty->is_class() && call_e->ty->sd == rt->sd))
+                        call_e = construct(info.fty->base, slot, from, loc, InitKind::Copy), slot = nullptr;
+                    else if (into_ret_slot(call_e, info.fty->base)) slot = nullptr;
+                    if (!slot) body->list().push_back(expr_stmt(call_e, loc));
+                    else body->list().push_back(expr_stmt(
+                        cast(is_sf(info.fty->base)       ? assign(slot, to_sf(call_e, info.fty->base))
+                             : info.fty->base->is_class() ? copy_into(slot, call_e, loc, true)
+                                                          : assign(slot, call_e),
+                             void_type),
+                        loc));
+                } else if (info.fty->base->kind == TypeKind::Void) {
+                    body->list().push_back(expr_stmt(call_e, loc));
+                } else if (info.fty->base->kind == TypeKind::Ref) {
+                    r->expr = addr_of(call_e);
+                } else {
+                    r->expr = cast(call_e, info.fty->base);
+                }
+                if (temps_.size() > tm0) {
+                    if (Expr* t = flush_temps(tm0)) body->list().push_back(expr_stmt(t, loc));
+                    temps_.resize(tm0);
+                }
+                body->list().push_back(r);
+            }
+            h->body = body;
+            ld.func_info[h].kind = 4; // Internal
+            ld.callable_invokes.push_back({wk, h, -callable_ids_[c->sd]});
+        }
+    }
 }
 
 }

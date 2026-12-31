@@ -269,6 +269,12 @@ struct LoweredRefs {
     Vec<u32> nodes;
     Vec<i32> strings;
     Vec<const Var*> undefined;
+    struct LocalIdReloc {
+        i32 inst_id;
+        u8 kind;
+        i64 local_id;
+    };
+    Vec<LocalIdReloc> id_relocs;
 };
 
 struct LowerShared {
@@ -382,11 +388,13 @@ class Lowerer {
             while (f->link) f = f->link;
             return !f->body;
         };
-        for (auto& [f, g] : prog.weak_addrs)
-            if (weak_undef(f)) std::fill(g->data().begin(), g->data().end(), 0);
-        for (auto& [g, off, f] : prog.weak_inits)
-            if (weak_undef(f)) std::fill_n(g->data().begin() + off, target_ptr_size, 0);
-        Vec<Pair<Var*, u32>> bounds = prog.section_vars.empty() ? Vec<Pair<Var*, u32>>{} : section_bounds(prog);
+        if (!opts.unit_mode) {
+            for (auto& [f, g] : prog.weak_addrs)
+                if (weak_undef(f)) std::fill(g->data().begin(), g->data().end(), 0);
+            for (auto& [g, off, f] : prog.weak_inits)
+                if (weak_undef(f)) std::fill_n(g->data().begin() + off, target_ptr_size, 0);
+        }
+        Vec<Pair<Var*, u32>> bounds = (opts.unit_mode || prog.section_vars.empty()) ? Vec<Pair<Var*, u32>>{} : section_bounds(prog);
         mod.globals.reserve(prog.globals.size());
         for (Var* g : prog.globals) {
             Global& gl = mod.globals.emplace_back();
@@ -414,7 +422,7 @@ class Lowerer {
                 if (!r.target) mod.string_used[r.string_index] = true;
             }
         }
-        if (!prog.section_vars.empty()) place_sections(sh, bounds);
+        if (!opts.unit_mode && !prog.section_vars.empty()) place_sections(sh, bounds);
         LoweredRefs top;
         u64 bodies = 0;
         for (Func* f : prog.funcs) bodies += f->body ? (16 + 8 * f->locals.size()) * work_ns : 0;
@@ -423,6 +431,42 @@ class Lowerer {
             Lowerer l(sh, top);
             if (prog.main) l.func_of(prog.main);
             for (Func* r : prog.roots) l.func_of(r);
+            if (opts.unit_mode && prog.ir_link) {
+                const auto& ld = *prog.ir_link;
+                for (Func* f : prog.funcs) {
+                    if (!f->body) continue;
+                    auto it = ld.func_info.find(f);
+                    if (it == ld.func_info.end()) continue;
+                    // Lower all Strong, Weak, explicit/exported defs, TU inits, TLS finis.
+                    u8 k = it->second.kind;
+                    if (k == 0 || k == 1 || it->second.is_main || it->second.is_tu_init
+                        || it->second.is_tu_tls_fini || f->spec_declared)
+                        l.func_of(f);
+                }
+                for (const auto& [prio, fn] : ld.tu_inits)
+                    if (fn) l.func_of(fn);
+                if (ld.tu_tls_fini) l.func_of(ld.tu_tls_fini);
+                for (const auto& fp : ld.fp_entries)
+                    if (fp.fn) l.func_of(fp.fn);
+                for (const auto& pc : ld.poly_classes) {
+                    for (const auto& vo : pc.voverrides)
+                        if (vo.target) l.func_of(vo.target);
+                    if (pc.ddel_fn) l.func_of(pc.ddel_fn);
+                    if (pc.mdel_fn) l.func_of(pc.mdel_fn);
+                }
+                for (const auto& et : ld.exc_types)
+                    if (et.dtor) l.func_of(et.dtor);
+                for (const auto& ce : ld.callables)
+                    if (ce.mgr_fn) l.func_of(ce.mgr_fn);
+                for (const auto& ci : ld.callable_invokes)
+                    if (ci.invoke_fn) l.func_of(ci.invoke_fn);
+                for (const auto& [f, fi] : ld.func_info)
+                    if (fi.disp_kind != 0 && fi.default_fn) l.func_of(fi.default_fn);
+                for (const auto& [wf, wg] : prog.weak_addrs)
+                    if (wf) l.func_of(wf);
+                for (const auto& wi : prog.weak_inits)
+                    if (wi.fn) l.func_of(wi.fn);
+            }
         }
         for (usize done = 0; done < sh.created.size();) {
             Vec<Func*> wave(sh.created.begin() + done, sh.created.end());
@@ -483,17 +527,18 @@ class Lowerer {
             for (usize k = 0; k < mod.strings.size(); ++k)
                 if (mod.strings[k].capacity() >= Program::large_string && !mod.string_used[k])
                     String().swap(mod.strings[k]);
-        if (!undefined_vars.empty() && opts.link) report_undefined_vars(undefined_vars);
+        if (!opts.unit_mode && !undefined_vars.empty() && opts.link) report_undefined_vars(undefined_vars);
         UnorderedSet<const Func*> uncallable;
-        if (!undefined.empty()) uncallable = never_taken(sh, mod, seen, undefined);
+        if (!opts.unit_mode && !undefined.empty()) uncallable = never_taken(sh, mod, seen, undefined);
         for (auto [g, u] : undefined) {
             Function* irf = LowerShared::node_of(g).irf;
-            if (uncallable.contains(g) && !elsewhere(irf)) {
+            if (!opts.unit_mode && uncallable.contains(g) && !elsewhere(irf)) {
                 trap_body(irf);
                 mod.funcs.push_back(irf);
                 continue;
             }
             irf->undefined = true;
+            if (opts.unit_mode) continue;
             if (g->runtime && target_host_function(irf->name)) continue;
             if (elsewhere(irf)) continue;
             opts.undefined->push_back({g, u, irf});
@@ -528,6 +573,130 @@ class Lowerer {
         mod.fn_ids = prog.fn_ids;
         mod.coroutines = prog.has_coroutines;
         mod.gnu_vectors = prog.gnu_vectors;
+        if (opts.unit_mode && opts.unit_meta && opts.unit_all_funcs && prog.ir_link) {
+            const auto& ld = *prog.ir_link;
+            UnitMeta& um = *opts.unit_meta;
+            um.cxx = prog.cxx;
+            um.has_coroutines = prog.has_coroutines;
+            um.gnu_vectors = prog.gnu_vectors;
+            um.exc_flag_global = prog.exc_active ? prog.exc_active->id : -1;
+            um.first_fn_id = i32(prog.first_fn_id ? prog.first_fn_id : 16);
+            um.fallback_reason = ld.fallback_reason;
+
+            auto node_idx = [&](const Func* fn) -> i32 {
+                if (!fn) return -1;
+                while (fn->link) fn = fn->link;
+                if (!fn->lower_node) return -1;
+                return i32(LowerShared::node_of(fn).index);
+            };
+
+            opts.unit_all_funcs->clear();
+            opts.unit_all_funcs->reserve(sh.node.size());
+            um.funcs.resize(sh.node.size());
+            for (usize i = 0; i < sh.node.size(); ++i) {
+                Func* f = sh.node[i].f;
+                Function* irf = sh.node[i].irf;
+                opts.unit_all_funcs->push_back(irf);
+                FuncLinkMeta& fm = um.funcs[i];
+                if (auto it = ld.func_info.find(f); it != ld.func_info.end()) {
+                    const auto& src = it->second;
+                    fm.link_sym = src.link_sym;
+                    fm.kind = LinkKind(src.kind);
+                    fm.disp_kind = DispKind(src.disp_kind);
+                    fm.disp_key = src.disp_key;
+                    fm.aux_key = src.aux_key;
+                    fm.cid_offset = src.cid_offset;
+                    fm.default_fn = node_idx(src.default_fn);
+                    fm.self_param = src.self_param;
+                    fm.is_main = src.is_main;
+                    fm.is_tu_init = src.is_tu_init;
+                    fm.is_tu_tls_fini = src.is_tu_tls_fini;
+                    fm.is_pure = src.is_pure;
+                    fm.is_sret = src.is_sret;
+                    fm.fp_noproto = src.fp_noproto;
+                    fm.fp_can_wide = src.fp_can_wide;
+                    fm.is_weak_undef = src.is_weak_undef;
+                    fm.init_prio = src.init_prio;
+                } else {
+                    fm.kind = LinkKind::Internal;
+                }
+                if (sh.node[i].refs) {
+                    for (const auto& r : sh.node[i].refs->id_relocs)
+                        um.inst_relocs.push_back({r.local_id, u32(i), r.inst_id, IdRelocKind(r.kind)});
+                }
+            }
+
+            um.globals.resize(prog.globals.size());
+            for (usize i = 0; i < prog.globals.size(); ++i) {
+                const Var* g = prog.globals[i];
+                if (auto it = ld.global_info.find(g); it != ld.global_info.end()) {
+                    um.globals[i].link_sym = it->second.link_sym;
+                    um.globals[i].kind = LinkKind(it->second.kind);
+                    um.globals[i].section_name = it->second.section_name;
+                } else {
+                    um.globals[i].kind = LinkKind::Internal;
+                }
+            }
+            for (const auto& gr : ld.global_id_relocs) {
+                if (gr.g && gr.g->id >= 0)
+                    um.global_id_relocs.push_back({gr.local_id, u32(gr.g->id), gr.offset, gr.width, IdRelocKind(gr.kind)});
+            }
+            for (const auto& fp : ld.fp_entries) {
+                if (i32 fi = node_idx(fp.fn); fi >= 0)
+                    um.fp_entries.push_back({fp.sig_key, fp.local_id, u32(fi), fp.is_weak, fp.can_wide});
+            }
+            for (const auto& pc : ld.poly_classes) {
+                PolyClassMeta m;
+                m.local_cid = pc.local_cid;
+                m.type_key = pc.type_key;
+                m.type_info_sym = pc.type_info_sym;
+                m.size = pc.size;
+                m.align = pc.align;
+                m.cid_offset = pc.cid_offset;
+                m.ddel_func_idx = node_idx(pc.ddel_fn);
+                m.mdel_func_idx = node_idx(pc.mdel_fn);
+                m.has_objects = pc.has_objects;
+                for (const auto& vr : pc.vbase_regions)
+                    m.vbase_regions.push_back({vr.offset, vr.extent, vr.ptr_offset});
+                for (const auto& b : pc.bases)
+                    m.bases.push_back({b.base_key, b.offset, b.cid_offset, b.is_public, b.is_ambiguous});
+                for (const auto& vo : pc.voverrides)
+                    if (i32 fi = node_idx(vo.target); fi >= 0) {
+                        RebaseMeta rm{vo.rebase.from_cid_off, vo.rebase.from_at, vo.rebase.to_ptr_off,
+                                      vo.rebase.to_off, vo.rebase.active, vo.rebase.from_vbase, vo.rebase.to_vbase};
+                        m.voverrides.push_back({vo.vdisp_key, vo.this_delta, vo.covar_delta, rm, u32(fi), vo.covar_is_ptr});
+                    }
+                um.poly_classes.push_back(std::move(m));
+            }
+            for (const auto& et : ld.exc_types) {
+                ExcTypeMeta m;
+                m.local_id = et.local_id;
+                m.type_key = et.type_key;
+                m.header_size = et.header_size;
+                m.is_ptr = et.is_ptr;
+                m.is_void_ptr = et.is_void_ptr;
+                m.ptr_const = et.ptr_const;
+                m.dtor_func_idx = node_idx(et.dtor);
+                for (const auto& eb : et.catchable_bases) m.catchable_bases.push_back({eb.base_key, eb.code});
+                um.exc_types.push_back(std::move(m));
+            }
+            for (const auto& ce : ld.callables)
+                um.callables.push_back({ce.local_neg_id, node_idx(ce.mgr_fn), ce.is_inline});
+            for (const auto& ci : ld.callable_invokes)
+                if (i32 fi = node_idx(ci.invoke_fn); fi >= 0)
+                    um.callable_invokes.push_back({ci.wrap_key, ci.local_neg_id, u32(fi)});
+            for (const auto& [wf, wg] : prog.weak_addrs) {
+                if (i32 fi = node_idx(wf); fi >= 0 && wg && wg->id >= 0)
+                    um.weak_addrs.push_back({u32(wg->id), u32(fi)});
+            }
+            for (const auto& wi : prog.weak_inits) {
+                if (i32 fi = node_idx(wi.fn); fi >= 0 && wi.obj && wi.obj->id >= 0)
+                    um.weak_inits.push_back({u32(wi.obj->id), wi.off, u32(fi)});
+            }
+            for (const auto& [prio, fn] : ld.tu_inits)
+                if (i32 fi = node_idx(fn); fi >= 0) um.tu_inits.push_back({prio, u32(fi)});
+            um.tu_tls_fini = node_idx(ld.tu_tls_fini);
+        }
         if (opts.reached)
             for (const LowerShared::NodeInfo& n : sh.node) opts.reached->insert(n.f);
         return std::move(mod);
@@ -3026,9 +3195,16 @@ class Lowerer {
         switch (e->kind) {
             case ExprKind::Int: {
                 Ty t = value_ty(e->ty);
-                if constexpr (target_ptr_size == 4)
-                    if (e->ty->kind == TypeKind::Ptr) return iconst(i64(u32(e->ival)), Ty::I64);
-                return iconst(e->ival, t == Ty::None ? Ty::I32 : t);
+                Inst* res = nullptr;
+                if constexpr (target_ptr_size == 4) {
+                    if (e->ty->kind == TypeKind::Ptr) res = iconst(i64(u32(e->ival)), Ty::I64);
+                }
+                if (!res) res = iconst(e->ival, t == Ty::None ? Ty::I32 : t);
+                if (opts_.unit_mode && prog_.ir_link) {
+                    if (auto it = prog_.ir_link->expr_relocs.find(e); it != prog_.ir_link->expr_relocs.end())
+                        refs_.id_relocs.push_back({res->id, it->second.first, it->second.second});
+                }
+                return res;
             }
             case ExprKind::Float: return fconst(e->fval);
             case ExprKind::Str: return addr(e);

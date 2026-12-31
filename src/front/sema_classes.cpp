@@ -3196,6 +3196,15 @@ Type* Parser::class_body(Type* st, u32 name) {
                 };
                 auto add_static = [&] {
                     prog_.globals.push_back(g);
+                    if (prog_.ir_link) {
+                        bool intern = sd->local_class || ns_is_internal(sd->ns);
+                        String sym = intern ? String() : type_key(st) + "::" + String(interner().name(fname));
+                        u8 lk = intern ? 4
+                              : g->undefined ? 5
+                              : (in_runtime() || is_inline || ds.is_inline || st->sd->tmpl || ds.is_constexpr || (g->is_const && g->has_init)) ? 2
+                                                                                               : 0;
+                        note_global_link(g, std::move(sym), lk);
+                    }
                     name_static();
                     note_section(g, member_from, decl_end);
                     if (init || is_inline || ds.is_inline)
@@ -4836,18 +4845,22 @@ bool Parser::subobject_downcast(Type* c, Type* from, u32 s, Type* target, u32* a
 Expr* Parser::store_class_id(Type* cls, Expr* obj) {
     if (!cls->sd->polymorphic) return nullptr;
     if (!cls->sd->has_objects) cls->sd->has_objects = true, object_classes_.push_back(cls->sd);
-    Expr* r = assign(member(obj, cls->sd->cid_offset, int_type), int_lit(word_class_id(cls, cls->sd->cid_offset), int_type));
+    Expr* r = assign(member(obj, cls->sd->cid_offset, int_type),
+                     tag_id_expr(int_lit(word_class_id(cls, cls->sd->cid_offset), int_type), 1, word_class_id(cls, cls->sd->cid_offset)));
     Vec<u32> offs;
     collect_cid_offsets(cls, 0, offs);
     for (u32 o : offs)
-        if (o != cls->sd->cid_offset)
-            r = comma(r, assign(member(obj, o, int_type), int_lit(word_class_id(cls, o), int_type)));
+        if (o != cls->sd->cid_offset) {
+            i32 wid = word_class_id(cls, o);
+            r = comma(r, assign(member(obj, o, int_type), tag_id_expr(int_lit(wid, int_type), 1, wid)));
+        }
     for (const VBase& v : cls->sd->vbases) {
         if (!v.ty->sd->polymorphic) continue;
         Vec<u32> vo{v.ty->sd->cid_offset};
         collect_cid_offsets(v.ty, 0, vo);
         for (u32 o : vo) {
-            r = comma(r, assign(member(vbase_lvalue(obj, v), o, int_type), int_lit(word_class_id(cls, v.offset + o), int_type)));
+            i32 wid = word_class_id(cls, v.offset + o);
+            r = comma(r, assign(member(vbase_lvalue(obj, v), o, int_type), tag_id_expr(int_lit(wid, int_type), 1, wid)));
             Expr* at = bin(ExprKind::Sub, long_type, cast(addr_of(vbase_lvalue(obj, v)), long_type), cast(addr_of(obj), long_type));
             r = comma(r, assign(member(vbase_lvalue(obj, v), o + 4, int_type), cast(bin(ExprKind::Add, long_type, at, int_lit(o, long_type)), int_type)));
         }
@@ -8226,6 +8239,7 @@ Expr* Parser::typeid_object(Type* t, SrcLoc loc) {
         g->has_init = true;
         g->relocs().push_back({0, i32(str_literal(m, loc)->ival)});
         prog_.globals.push_back(g);
+        if (prog_.ir_link) note_global_link(g, internal ? String() : String(interner().name(g->name)), internal ? 4 : 2);
     }
     if (sd) class_typeids_[sd] = g;
     return var_ref(g, loc);
@@ -9276,7 +9290,8 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
 }
 
 void Parser::wrap_main_for_statics() {
-    if (static_objs_.empty() || !prog_.main) return;
+    if (static_objs_.empty()) return;
+    if (!prog_.main && !parse_setup.ir_unit_mode) return;
     for (usize i = 0; i < static_objs_.size();) {
         usize n0 = lazy_queue_.size();
         for (; i < static_objs_.size(); ++i)
@@ -9284,14 +9299,17 @@ void Parser::wrap_main_for_statics() {
         if (lazy_queue_.size() > n0) drain_lazy();
     }
     no_static_pick_ = true;
+    SrcLoc loc = prog_.main ? prog_.main->loc : static_objs_[0].obj->loc;
     Func* user = prog_.main;
-    user->name = interner().intern("main.user");
-    Func* w = arena().make<Func>();
-    w->name = interner().intern("main");
-    w->ty = user->ty;
-    w->loc = user->loc;
-    prog_.funcs.push_back(w);
-    SrcLoc loc = user->loc;
+    Func* w = nullptr;
+    if (user && !parse_setup.ir_unit_mode) {
+        user->name = interner().intern("main.user");
+        w = arena().make<Func>();
+        w->name = interner().intern("main");
+        w->ty = user->ty;
+        w->loc = user->loc;
+        prog_.funcs.push_back(w);
+    }
     Func* sf = internal_func(interner().intern("main.statics"), void_type, {});
     sf->loc = loc;
     Override in_sf(fn_, sf);
@@ -9358,6 +9376,13 @@ void Parser::wrap_main_for_statics() {
     again->expr = run_handlers(int_lit(0, long_type));
     sb->list().push_back(again);
     sf->body = sb;
+    if (parse_setup.ir_unit_mode) {
+        Override in_init(fn_, global_init_func());
+        use(sf);
+        if (Func* ax = runtime_func("atexit"))
+            global_init_->body->list().push_back(expr_stmt(call(ax, {func_address(sf, loc)}, loc), loc));
+        return;
+    }
     fn_ = w;
     Expr* call_main = mk(ExprKind::Call, int_type, loc);
     call_main->fn = user;

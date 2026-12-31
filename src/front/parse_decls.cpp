@@ -7841,6 +7841,23 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     else if (fresh && !in_runtime()) (weak_definition() || pragma_weak(name) ? g->weak_undef : g->undefined) = true;
     else if (g->undefined && weak_definition()) g->undefined = false, g->weak_undef = true;
     if (weak_definition() || pragma_weak(name)) made_weak(g);
+    if (prog_.ir_link) {
+        bool intern = !in_runtime() && (decl_internal_ || ns_is_internal(cur_ns_));
+        String sym;
+        if (!intern) {
+            sym = (in_runtime() || user_extern_c_ || !cxx() || !cur_ns_)
+                ? String(interner().name(name))
+                : ns_qual_name(cur_ns_, name);
+        }
+        u8 lk = in_runtime() ? 2
+              : intern ? 4
+              : g->weak_undef ? 6
+              : g->undefined ? 5
+              : (ds.is_inline || ds.is_constexpr) ? 2
+              : (weak_definition() || pragma_weak(name)) ? 1
+              : 0;
+        note_global_link(g, std::move(sym), lk);
+    }
     if (tu_main_lines_ && ds.is_inline && cxx() && (!ds.is_extern || init || paren)) inline_var_defined_.insert(g);
     if (cxx() && ty->kind == TypeKind::Ref) {
         if (paren && args.size() == 1) init = args[0];
