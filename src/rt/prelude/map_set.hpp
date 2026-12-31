@@ -1279,10 +1279,12 @@ struct __ftl_assoc {
     return *this;                                                                                                      \
   }
 #define __FTL_MAP_LIST_CTORS(X)                                                                                        \
-  template <class P> X(initializer_list<P> il) {                                                                       \
+  template <class P> requires(!is_same_v<remove_cvref_t<P>, X> && requires(const P& p) { p.first; p.second; })          \
+  X(initializer_list<P> il) {                                                                                          \
     for (const P& kv : il) this->__put_copy(pair<K, V>(kv.first, kv.second), nullptr, true);                           \
   }                                                                                                                    \
-  template <class P> X(initializer_list<P> il, const Cmp& c) : B(c) {                                                  \
+  template <class P> requires(!is_same_v<remove_cvref_t<P>, X> && requires(const P& p) { p.first; p.second; })          \
+  X(initializer_list<P> il, const Cmp& c) : B(c) {                                                                     \
     for (const P& kv : il) this->__put_copy(pair<K, V>(kv.first, kv.second), nullptr, true);                           \
   }                                                                                                                    \
   X(initializer_list<pair<K, V>> il) {                                                                                 \

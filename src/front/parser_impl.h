@@ -686,7 +686,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     }
 
     Expr* tag_id_expr(Expr* e, u8 kind, i64 local_id) {
-        if (prog_.ir_link && e) prog_.ir_link->expr_relocs[e] = {kind, local_id};
+        (void)local_id;
+        if (prog_.ir_link && e) e->id_reloc = u8(kind + 1);
         return e;
     }
     String ns_qual_name(u32 ns, u32 sym) const {
@@ -1729,11 +1730,12 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool deferred_constraint_holds(Func* f);
     void member_tail_rest(Func* f, Vec<Var*>& params, bool listed);
     void finish_class(Type* st);
-    Expr* store_class_id(Type* cls, Expr* obj);
+    Expr* store_class_id(Type* cls, Expr* obj, bool mark_objects = true);
     void collect_cid_offsets(Type* cls, u32 base, Vec<u32>& out);
     static bool may_declare_method(StructDef* sd, u32 name);
     Func* final_overrider(Type* c, Func* f);
     static bool overrides(Func* m, Func* v);
+    static Vec<Pair<Type*, u32>> poly_subobjects(Type* c);
     void assign_sub_ids(Type* c);
     i32 word_class_id(Type* cls, u32 word);
     void class_views(Type* c, Type* t, Vec<Pair<i32, u32>>& out);
@@ -1900,6 +1902,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     UnorderedMap<Pair<const Field*, usize>, Pair<Var*, Var*>, PtrPairHash> field_statics_;
     Pair<Var*, Var*>* field_static();
     UnorderedMap<StructDef*, Vec<Type*>> laid_out_with_;
+    UnorderedMap<StructDef*, Vec<Pair<Func*, usize>>> provisional_explicits_;
     struct LazyInst {
         Type* st;
         TemplateDef* td;
@@ -3896,13 +3899,14 @@ class Parser : TokenCursor, ParseState, SoftState {
         Vec<Var*> params;
         Vec<u32> packs;
         i8 eager;
+        ThinVec<PlainPair<u32, TArg>> bindings = {};
     };
     Vec<NxDefer> nx_defer_;
     UnorderedMap<StructDef*, UnorderedMap<u32, Vec<Func*>>> nx_deferred_;
     bool nx_operand_at(Vec<Var*>* params, ListRef<u32> packs, bool& ne);
     u8 nx_names_member(usize at);
     bool nx_names_later_member(const LateNx& l, StructDef* sd, const UnorderedMap<u32, usize>* last);
-    void defer_nx(Func* f, Type* cls, usize at, ListRef<Var*> params);
+    void defer_nx(Func* f, Type* cls, usize at, ListRef<Var*> params, ThinVec<PlainPair<u32, TArg>> bindings = {});
     usize settle_member_nx(Type* ft, Vec<Var*>& params);
     bool eval_nx(NxDefer& d, bool& ne);
     void verify_deferred_nx(Type* st, usize from);
@@ -5892,6 +5896,14 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u32>& ptrs, Vec<u8>& out,
                       Vec<Var::Reloc>& relocs);
     bool const_eval_into(Var* v, Expr* init, Vec<u8>& out, Vec<Var::Reloc>* relocs_out = nullptr);
+    Vec<Program::IRLinkData::GlobIdReloc> ce_id_relocs_;
+    void add_global_id_reloc(Var* g, u32 offset, u8 width, u8 kind, i64 local_id) {
+        if (!prog_.ir_link || !g) return;
+        Program::IRLinkData::GlobIdReloc r{g, offset, width, kind, local_id};
+        if (g->global) prog_.ir_link->global_id_relocs.push_back(r);
+        prog_.ir_link->var_id_relocs[g].push_back(r);
+    }
+    void commit_const_id_relocs(Var* g);
     bool const_copy_into(Var* g, Expr* init, Expr* c);
     struct ConstexprDyn {
         Expr* init;

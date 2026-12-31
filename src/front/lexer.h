@@ -424,6 +424,7 @@ extern bool x87_long_double;
 extern bool c_before_c23;
 extern i64 c_stdc_version;
 extern bool gnu89_inline;
+extern bool char8_t_on;
 extern bool fcommon;
 extern const Vec<u8>* unit_contracts;
 extern const Vec<u8>* unit_common;

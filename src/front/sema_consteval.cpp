@@ -202,6 +202,60 @@ struct ConstEval {
     UnorderedMap<i64, u32> strs{};
     UnorderedMap<i64, u32> fn_blocks{};
     UnorderedMap<u64, Pair<i64, u32>> str_contents{};
+    struct IdWrite { u32 off; u8 width; u8 kind; i64 local_id; };
+    UnorderedMap<u32, Vec<IdWrite>> id_writes{};
+    static u8 expr_id_reloc(const Expr* x) {
+        while (x && x->kind == ExprKind::Cast && x->ty && x->ty->kind != TypeKind::Bool && x->ty->size >= 4) {
+            if (x->id_reloc) return x->id_reloc;
+            x = x->a;
+        }
+        return (x && x->kind == ExprKind::Int) ? x->id_reloc : 0;
+    }
+    static u64 off_of(i64 ptr) { return u32(ptr); }
+    void clear_id_writes(u64 blk, u64 off, usize n) {
+        if (id_writes.empty() || !n) return;
+        auto it = id_writes.find(u32(blk));
+        if (it == id_writes.end()) return;
+        std::erase_if(it->second, [&](const IdWrite& w) {
+            return u64(w.off) < off + n && off < u64(w.off) + w.width;
+        });
+        if (it->second.empty()) id_writes.erase(it);
+    }
+    void record_id_write(i64 ptr, usize n, u8 kind, i64 local_id) {
+        u64 blk = blk_of(ptr), off = off_of(ptr);
+        clear_id_writes(blk, off, n);
+        id_writes[u32(blk)].push_back({u32(off), u8(n), kind, local_id});
+    }
+    void note_store_id(i64 ptr, usize n, Type* t, i64 v, u8 reloc_kind) {
+        if (reloc_kind) record_id_write(ptr, n, u8(reloc_kind - 1), v);
+        else if (t && t->kind == TypeKind::Ptr && t->base && t->base->kind == TypeKind::Func && v >= Parser::first_func_id)
+            record_id_write(ptr, n, 0, v);
+        else if (!id_writes.empty()) clear_id_writes(blk_of(ptr), off_of(ptr), n);
+    }
+    void copy_id_writes(i64 dst, i64 src, usize n) {
+        if (id_writes.empty() || !n) return;
+        u64 db = blk_of(dst), doff = off_of(dst);
+        u64 sb = blk_of(src), soff = off_of(src);
+        Vec<IdWrite> moved;
+        if (auto it = id_writes.find(u32(sb)); it != id_writes.end()) {
+            for (const IdWrite& w : it->second) {
+                if (u64(w.off) >= soff && u64(w.off) + w.width <= soff + n)
+                    moved.push_back({u32(doff + (u64(w.off) - soff)), w.width, w.kind, w.local_id});
+            }
+        }
+        clear_id_writes(db, doff, n);
+        if (!moved.empty()) {
+            auto& dv = id_writes[u32(db)];
+            dv.insert(dv.end(), moved.begin(), moved.end());
+        }
+    }
+    void import_var_id_writes(const Var* v, u32 b) {
+        if (!p->prog_.ir_link || p->prog_.ir_link->var_id_relocs.empty()) return;
+        auto it = p->prog_.ir_link->var_id_relocs.find(v);
+        if (it == p->prog_.ir_link->var_id_relocs.end() || it->second.empty()) return;
+        auto& dv = id_writes[b];
+        for (const auto& r : it->second) dv.push_back({r.offset, r.width, r.kind, r.local_id});
+    }
     long steps = 0;
     enum Flow { Next, Ret, Brk, Cont };
     i64 ret = 0;
@@ -869,11 +923,14 @@ struct ConstEval {
         }
         return wrap(i64(raw), t);
     }
-    void store(i64 ptr, Type* t, i64 v) {
+    void store(i64 ptr, Type* t, i64 v, u8 reloc_kind = 0) {
         usize n = width(t);
         if (!scalar_width(n) && !(n = long_double_width(t))) return (void)fail();
         if (n == target_ptr_size) note_holder(ptr, v);
-        if (u8* q = at(ptr, n, true)) put(q, n, t, v);
+        if (u8* q = at(ptr, n, true)) {
+            put(q, n, t, v);
+            if (p->prog_.ir_link) note_store_id(ptr, n, t, v, reloc_kind);
+        }
     }
     usize frame_start = 0;
     usize held_top = 0;
@@ -924,14 +981,21 @@ struct ConstEval {
         if (u64 db = blk_of(dst); db < frame_start || mem[db].lasting)
             for (usize i = 0, by = pointer_step(n); i + target_ptr_size <= n; i += by) note_holder(dst, get_ptr(s + i));
         std::memmove(d, s, n);
+        if (!id_writes.empty()) copy_id_writes(dst, src, n);
     }
     void put_text(i64 dst, const String& text, usize room) {
         const usize n = min(text.size(), room);
-        if (u8* d = n ? at(dst, n, true) : nullptr) std::memcpy(d, text.data(), n);
+        if (u8* d = n ? at(dst, n, true) : nullptr) {
+            std::memcpy(d, text.data(), n);
+            if (!id_writes.empty()) clear_id_writes(blk_of(dst), off_of(dst), n);
+        }
     }
     void zero(i64 dst, usize n) {
         if (!n) return;
-        if (u8* d = at(dst, n, true)) std::memset(d, 0, n);
+        if (u8* d = at(dst, n, true)) {
+            std::memset(d, 0, n);
+            if (!id_writes.empty()) clear_id_writes(blk_of(dst), off_of(dst), n);
+        }
     }
     static constexpr usize borrow_bytes = 128;
     static u8* borrowed_bytes(const void* q) { return static_cast<u8*>(const_cast<void*>(q)); }
@@ -1079,6 +1143,7 @@ struct ConstEval {
                 lend_relocs(b, v);
                 mem[b].named = true;
                 globals[v] = b;
+                import_var_id_writes(v, b);
                 return ptr_of(b, 0);
             }
             usize size = max<usize>(v->cdata().size(), v->ty->size);
@@ -1089,6 +1154,7 @@ struct ConstEval {
             mem[b].named = true;
             mem[b].frozen = true;
             globals[v] = b;
+            import_var_id_writes(v, b);
             if (!relocate(v, b)) return 0;
             return ptr_of(b, 0);
         }
@@ -1103,6 +1169,7 @@ struct ConstEval {
             held_top = b + 1;
             temps_seen += v->is_temp != 0;
             env_set(v, b);
+            import_var_id_writes(v, b);
             return ptr_of(b, 0);
         }
         u32 b = new_block(width(v->ty));
@@ -1110,6 +1177,7 @@ struct ConstEval {
         if (v->const_agg && v->cdata().size() >= v->ty->size) {
             if (v->ty->size) std::memcpy(data(b), v->cdata().data(), v->ty->size);
             mem[b].written = true;
+            import_var_id_writes(v, b);
             if (!relocate(v, b)) return 0;
         } else if (v->const_init && v->ty->is_integer()) {
             i64 c = v->const_value;
@@ -1216,8 +1284,10 @@ struct ConstEval {
         raw_read = false;
         u64 nv = (old & ~mask) | ((u64(v) << off) & mask);
         if (usize n = bf_bytes(unit, ty); n != bf_unit(ty)->size) {
-            if (u8* q = at(unit, n, true))
+            if (u8* q = at(unit, n, true)) {
                 for (usize i = 0; i < n; ++i) q[i] = u8(nv >> (8 * i));
+                if (!id_writes.empty()) clear_id_writes(blk_of(unit), off_of(unit), n);
+            }
         } else {
             store(unit, bf_unit(ty), i64(nv));
         }
@@ -1251,7 +1321,7 @@ struct ConstEval {
             } else if (et->is_aggregate() && (overlapped_empty(ty, off, et) || empty_over_data(et, base + off))) {
                 eval(a);
             } else if (et->is_aggregate()) copy(base + off, eval(a), et->size);
-            else store(base + off, et, eval(a));
+            else store(base + off, et, eval(a), p->prog_.ir_link ? expr_id_reloc(a) : 0);
         }
     }
     bool empty_over_data(Type* t, i64 dst) const {
@@ -1312,7 +1382,7 @@ struct ConstEval {
                     if (!ok) return 0;
                     r = &env[k];
                     if (r->b == reg) return r->val = norm(r->v->ty, v), v;
-                    store(ptr_of(r->b, 0), e->a->ty, v);
+                    store(ptr_of(r->b, 0), e->a->ty, v, p->prog_.ir_link ? expr_id_reloc(e->b) : 0);
                     return ok ? norm(e->a->ty, v) : 0;
                 }
                 break;
@@ -1411,16 +1481,19 @@ struct ConstEval {
                     return ok ? bf_store(unit, e->a->ty, e->a->bit_width, e->a->bit_offset, v) : 0;
                 }
                 i64 v = eval(e->b);
+                u8 rk = p->prog_.ir_link ? expr_id_reloc(e->b) : 0;
                 Slot* r = nullptr;
                 if (Blk* B = ok ? local_block(e->a, width(e->a->ty), &r) : nullptr) {
                     B->written = true;
-                    put(B->p, width(e->a->ty), e->a->ty, v);
+                    usize wn = width(e->a->ty);
+                    put(B->p, wn, e->a->ty, v);
+                    if (p->prog_.ir_link) note_store_id(ptr_of(u32(B - mem.data()), 0), wn, e->a->ty, v, rk);
                     return v;
                 }
                 if (r) return r->val = norm(r->v->ty, v), v;
                 i64 a = addr(e->a);
                 acc = e->a;
-                store(a, e->a->ty, v);
+                store(a, e->a->ty, v, rk);
                 acc = nullptr;
                 return v;
             }
@@ -2157,6 +2230,7 @@ struct ConstEval {
             fresh.p = q, fresh.size = B.size, fresh.holder = B.holder, fresh.bits = B.bits && !B.borrowed;
             B = fresh;
             std::memset(q, 0, B.size);
+            if (!id_writes.empty()) clear_id_writes(b, 0, B.size);
             return b;
         }
         u32 b = new_block(width(v->ty));
@@ -2910,6 +2984,7 @@ Parser::ConstVal Parser::const_value(Expr* e, ConstVal::Mode mode) {
 
 bool Parser::const_eval_data(Expr* e, Type* t, Vec<u8>& out, Vec<Var::Reloc>* relocs_out) {
     ce_hard_ = ce_off_end_ = false;
+    ce_id_relocs_.clear();
     ce_last_ = {1, e, t, nullptr};
     if ((!cxx() && !c_constexpr_) || !t->is_aggregate() || t->is_owning()) return false;
     ConstEval ev{this};
@@ -2917,20 +2992,36 @@ bool Parser::const_eval_data(Expr* e, Type* t, Vec<u8>& out, Vec<Var::Reloc>* re
     ev.no_leak(e->loc);
     ce_hard_ = ev.hard, ce_off_end_ = ev.off_end;
     if (!ev.ok || !ev.mem[b].written) return false;
+    auto collect_ids = [&] {
+        if (!prog_.ir_link || ev.id_writes.empty()) return;
+        if (auto it = ev.id_writes.find(b); it != ev.id_writes.end()) {
+            for (const auto& w : it->second)
+                if (u64(w.off) + w.width <= t->size)
+                    ce_id_relocs_.push_back({nullptr, w.off, w.width, w.kind, w.local_id});
+        }
+    };
     Vec<u32> ptrs;
-    if (relocs_out && pointer_offsets(t, 0, ptrs)) return image_relocs(ev, b, t, nullptr, ptrs, out, *relocs_out);
+    if (relocs_out && pointer_offsets(t, 0, ptrs)) {
+        if (!image_relocs(ev, b, t, nullptr, ptrs, out, *relocs_out)) return false;
+        collect_ids();
+        return true;
+    }
     if (!plain_data(t)) return false;
     if constexpr (target_ptr_size == 4) {
         Vec<Var::Reloc> none;
         ptrs.clear();
-        return pointer_offsets(t, 0, ptrs) && image_relocs(ev, b, t, nullptr, ptrs, out, none);
+        if (!pointer_offsets(t, 0, ptrs) || !image_relocs(ev, b, t, nullptr, ptrs, out, none)) return false;
+        collect_ids();
+        return true;
     }
     out.assign(ev.data(b), ev.data(b) + t->size);
+    collect_ids();
     return true;
 }
 
 bool Parser::const_eval_into(Var* v, Expr* init, Vec<u8>& out, Vec<Var::Reloc>* relocs_out) {
     ce_hard_ = ce_off_end_ = false;
+    ce_id_relocs_.clear();
     ce_last_ = {2, init, nullptr, v};
     if (!cxx()) return false;
     Vec<u32> ptrs;
@@ -2948,7 +3039,38 @@ bool Parser::const_eval_into(Var* v, Expr* init, Vec<u8>& out, Vec<Var::Reloc>* 
     if (!image_relocs(ev, b, v->ty, v, ptrs, out, relocs)) return false;
     if (relocs_out) *relocs_out = std::move(relocs);
     else if (relocatable) v->relocs() = std::move(relocs);
+    if (prog_.ir_link && !ev.id_writes.empty()) {
+        if (auto it = ev.id_writes.find(b); it != ev.id_writes.end()) {
+            for (const auto& w : it->second)
+                if (u64(w.off) + w.width <= v->ty->size)
+                    ce_id_relocs_.push_back({nullptr, w.off, w.width, w.kind, w.local_id});
+        }
+    }
+    if (prog_.ir_link && v && &out == &v->data()) commit_const_id_relocs(v);
     return true;
+}
+
+void Parser::commit_const_id_relocs(Var* v) {
+    if (!prog_.ir_link || !v) return;
+    auto& vm = prog_.ir_link->var_id_relocs;
+    if (ce_id_relocs_.empty()) {
+        if (auto it = vm.find(v); it != vm.end()) {
+            vm.erase(it);
+            if (v->global)
+                std::erase_if(prog_.ir_link->global_id_relocs, [v](const auto& r) { return r.g == v; });
+        }
+        return;
+    }
+    if (vm.contains(v) && v->global)
+        std::erase_if(prog_.ir_link->global_id_relocs, [v](const auto& r) { return r.g == v; });
+    auto& dst = vm[v];
+    dst.clear();
+    dst.reserve(ce_id_relocs_.size());
+    for (auto r : ce_id_relocs_) {
+        r.g = v;
+        dst.push_back(r);
+        if (v->global) prog_.ir_link->global_id_relocs.push_back(r);
+    }
 }
 
 bool Parser::image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u32>& ptrs, Vec<u8>& out,

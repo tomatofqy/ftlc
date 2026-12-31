@@ -747,6 +747,7 @@ struct Assembler {
 
     bool disp32_only = false;
     bool force_vex = false;
+    int note_depth = 0;
     void modrm(int reg, const Operand& rm) {
         reg &= 7;
         if (rm.kind == 'r') return byte(0xC0 | reg << 3 | (rm.reg & 7));
@@ -1518,6 +1519,14 @@ struct Assembler {
                 while (out.size() % to) byte(u8(fill));
             return;
         }
+        if (!ext && name == ".pushsection" && args.contains(".note.")) {
+            ++note_depth;
+            return;
+        }
+        if (!ext && name == ".popsection" && note_depth > 0) {
+            --note_depth;
+            return;
+        }
         if (name == ".p2align" || name == ".align" || name == ".balign" || name == ".att_syntax" || name == ".code64") return;
         fail("the directive '" + String(name) + "' is not supported by FTLC yet");
     }
@@ -1530,7 +1539,7 @@ struct Assembler {
             usize k = 0;
             while (k < s.size() && (std::isalnum(u8(s[k])) || s[k] == '_' || s[k] == '.' || s[k] == '$')) ++k;
             if (k && k < s.size() && s[k] == ':') {
-                labels.push_back({String(s.substr(0, k)), out.size(), stmt_no});
+                if (note_depth == 0) labels.push_back({String(s.substr(0, k)), out.size(), stmt_no});
                 s.remove_prefix(k + 1);
                 continue;
             }
@@ -1538,6 +1547,11 @@ struct Assembler {
             for (char& c : lower) c = char(std::tolower(u8(c)));
             StringView name = lower;
             StringView rest = asm_trim(s.substr(k));
+            if (note_depth > 0) {
+                if (name == ".pushsection") ++note_depth;
+                else if (name == ".popsection") --note_depth;
+                return;
+            }
             String sized;
             for (usize b = 0, e = 0; b < rest.size() && (name == "stos" || name == "lods" || name == "scas"); b = e + 1) {
                 e = min(rest.find(',', b), rest.size());

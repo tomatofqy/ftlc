@@ -949,10 +949,10 @@ Expr* Parser::vector_from_list(Expr* v, Expr* list) {
             return lib_call(HookId::lib_range_assign, {v, list->args()[0], list->args()[1]}, list->loc);
         auto conv = [&](Expr* x) { return probe_convertible(x->is_lvalue() ? Types::ref(x->ty) : x->ty, et); };
         if (a->is_class() && b->is_class() && a->sd == b->sd && et->is_class() && et->sd != a->sd
-            && !(conv(list->args()[0]) && conv(list->args()[1])))
+            && declares_operator(a, "operator++") && !(conv(list->args()[0]) && conv(list->args()[1])))
             return lib_call(HookId::lib_range_assign, {v, list->args()[0], list->args()[1]}, list->loc);
         if (a->is_class() && b->is_class() && a->sd == b->sd && (et->is_scalar() || et->is_string())
-            && none_of(a->sd->methods, conversion_fn))
+            && declares_operator(a, "operator++") && none_of(a->sd->methods, conversion_fn))
             return lib_call(HookId::lib_range_assign, {v, list->args()[0], list->args()[1]}, list->loc);
     }
     bool plain_et = trivial_copy_type(et) && !elem_needs_dtor(et);

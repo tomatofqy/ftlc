@@ -128,6 +128,7 @@ bool x87_long_double = false;
 bool c_before_c23 = false;
 i64 c_stdc_version = 202311;
 bool gnu89_inline = false;
+bool char8_t_on = true;
 bool fcommon = false;
 const Vec<u8>* unit_contracts = nullptr;
 const Vec<u8>* unit_common = nullptr;

@@ -2524,7 +2524,10 @@ Expr* Parser::postfix_full(Expr* e) {
                             continue;
                         }
                     }
-                    e = finish_member_template_call(xobj ? e : obj, tds, bound, parse_args(), loc);
+                    Type* saved_qobj = exchange(qual_obj_, nullptr);
+                    Vec<Expr*> t_args = parse_args();
+                    qual_obj_ = saved_qobj;
+                    e = finish_member_template_call(xobj ? e : obj, tds, bound, std::move(t_args), loc);
                     continue;
                 }
             }
@@ -2542,7 +2545,9 @@ Expr* Parser::postfix_full(Expr* e) {
             MemberNext then;
             Expr* r = finish_member(e, name, syntax, then);
             if (then == MemberNext::Call) {
+                Type* saved_qobj = exchange(qual_obj_, nullptr);
                 Vec<Expr*> args = parse_args();
+                qual_obj_ = saved_qobj;
                 e = finish_member_call(e, name, std::move(args), syntax);
                 continue;
             }
@@ -3088,7 +3093,7 @@ Expr* Parser::number_literal() {
         if (imag) return cplx_const(0, e->fval, t.suffix & SufFloat, loc);
         return udl_suffix(e, loc);
     }
-    if (t.suffix & SufChar8) return udl_suffix(int_lit(t.ival & 255, cxx() ? char8_type : uchar_type, loc), loc);
+    if (t.suffix & SufChar8) return udl_suffix(int_lit(t.ival & 255, cxx() ? (char8_t_on ? char8_type : char_type) : uchar_type, loc), loc);
     return udl_suffix(int_lit(t.ival, cxx() ? char_type : int_type, loc), loc);
 }
 
@@ -3628,8 +3633,12 @@ Expr* Parser::primary_member_paths(const Token& id, const Entry* e, bool qualifi
                     && lib_base_method(cur_class_, id.sym))) {
                 auto args = call_args();
                 auto no_object = [](Func* m) { return m->is_static && !m->xobj; };
-                bool statics = !member_tmpl && !cands.empty() && std::ranges::all_of(cands, no_object);
+                bool statics = (!member_tmpl || static_tmpl) && !cands.empty() && std::ranges::all_of(cands, no_object);
                 if (this_var_ && !statics) return method_call(this_object(loc), id.sym, args, loc, true);
+                if (member_tmpl && static_tmpl) {
+                    add_member_templates(cur_class_, id.sym, args, cands, false);
+                    keep_static_non_friends(cands);
+                }
                 Func* f = pick_overload(cands, args, loc, "member function", id.sym);
                 check_func_access(cur_class_, f, loc);
                 return call_func(f, std::move(args), loc);
@@ -3774,7 +3783,7 @@ Expr* Parser::string_literal(const Token& t, SrcLoc loc) {
         g->cv = Var::obj_const;
         return udl_suffix(var_ref(g, loc), loc, i64(cps.size()));
     }
-    Type* elem = !(t.suffix & SufStr8) ? char_type : cxx() ? char8_type : c_stdc_version > 201710 ? uchar_type : char_type;
+    Type* elem = !(t.suffix & SufStr8) ? char_type : cxx() ? (char8_t_on ? char8_type : char_type) : c_stdc_version > 201710 ? uchar_type : char_type;
     usize n = lx_.strings[t.str].size();
     prog_.large_strings |= n >= Program::large_string;
     Expr* e = mk(ExprKind::Str, array(elem, i64(n) + 1), loc);

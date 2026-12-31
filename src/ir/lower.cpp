@@ -686,6 +686,7 @@ class Lowerer {
                     fm.is_weak_undef = src.is_weak_undef;
                     fm.is_extern_c = src.is_extern_c;
                     fm.init_prio = src.init_prio;
+                    fm.fp_params = src.fp_params;
                 } else {
                     fm.kind = LinkKind::Internal;
                 }
@@ -3273,9 +3274,8 @@ class Lowerer {
                     if (e->ty->kind == TypeKind::Ptr) res = iconst(i64(u32(e->ival)), Ty::I64);
                 }
                 if (!res) res = iconst(e->ival, t == Ty::None ? Ty::I32 : t);
-                if (opts_.unit_mode && prog_.ir_link) {
-                    if (auto it = prog_.ir_link->expr_relocs.find(e); it != prog_.ir_link->expr_relocs.end())
-                        refs_.id_relocs.push_back({res->id, it->second.first, it->second.second});
+                if (opts_.unit_mode && prog_.ir_link && e->id_reloc) {
+                    refs_.id_relocs.push_back({res->id, u8(e->id_reloc - 1), e->ival});
                 }
                 return res;
             }

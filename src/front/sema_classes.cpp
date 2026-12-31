@@ -683,7 +683,7 @@ LexResult::AttrRec Parser::attrs_in(usize from, usize to) const {
 }
 
 u16 Parser::declaration_attrs(Func* f, usize from, usize to) {
-    if (pragma_weak(f->name) && !in_runtime()) f->attrs |= FnAttr::Weak, made_weak(f);
+    if ((pragma_weak(f->name) || pragma_weak(plain_name(f->name))) && !in_runtime()) f->attrs |= FnAttr::Weak, made_weak(f);
     if (lx_.attrs.empty() || in_runtime()) return 0;
     LexResult::AttrRec a = attrs_in(from, to);
     if (!a.at) return 0;
@@ -990,7 +990,7 @@ bool Parser::class_scope_names(Type* cls, Vec<Pair<u32, Entry>>& out, bool as_ba
         if (a.obj() || (!a.ty && a.fn())) return false;
         if (a.ty) out.push_back({sym, {EntryKind::Type, 0, a.ty, 0}});
         else if (a.tt()) out.push_back({sym, {EntryKind::Template, 0, a.tt(), 0}});
-        else out.push_back({sym, {EntryKind::EnumConst, 0, vph_entry_p(a.vph, nullptr), a.value}});
+        else out.push_back({sym, {EntryKind::EnumConst, 0, vph_entry_p(a.vph, a.vty), a.value}});
     }
     for (auto& [sym, t] : sd->nested) out.push_back({sym, {EntryKind::Type, 0, t, 0}});
     for (auto& [sym, td] : sd->nested_templates) out.push_back({sym, {EntryKind::Template, 0, td, 0}});
@@ -1906,6 +1906,22 @@ void Parser::relayout_users(StructDef* done) {
         u->align = align;
         if (u->quals) Types::sync_quals(u);
         sd->zp_memo = 0, sd->ob_memo = UINT32_MAX;
+        if (auto pe_it = provisional_explicits_.find(sd); pe_it != provisional_explicits_.end()) {
+            Vec<Pair<Func*, usize>> pes = std::move(pe_it->second);
+            provisional_explicits_.erase(pe_it);
+            for (auto& [pf, pat] : pes) {
+                SavedState s = enter_template(sd->ns);
+                bool sv_s = sfinae_, sv_pat = in_pattern_;
+                sfinae_ = in_pattern_ = false;
+                enter_class_scope(u);
+                cur_class_ = u;
+                pos_ = pat;
+                pf->is_explicit = explicit_spec();
+                pop_scope();
+                sfinae_ = sv_s, in_pattern_ = sv_pat;
+                restore(s);
+            }
+        }
         relayout_users(sd);
     }
 }
@@ -2691,6 +2707,7 @@ Type* Parser::class_body(Type* st, u32 name) {
         }
         usize member_from = pos_;
         bool is_virtual = false, is_inline = false, is_explicit = false, is_friend = false, is_static = false, is_constexpr = false;
+        usize explicit_cond_pos = 0;
         bool is_consteval = false, is_constinit = false;
         bool is_mutable = false, no_unique = false;
         if (is_ident(S_friend, 1) && !is_ident(S_friend) && is_type_start(0))
@@ -2702,6 +2719,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             if (is_ident(S___ftl_no_unique_address)) no_unique = true;
             else if (is_ident(S_virtual)) is_virtual = true;
             else if (is_ident(S_explicit)) {
+                if (peek(1).kind == Tok::LParen) explicit_cond_pos = pos_;
                 is_explicit = explicit_spec();
                 continue;
             } else if (is_ident(S_friend)) is_friend = true;
@@ -2805,6 +2823,13 @@ Type* Parser::class_body(Type* st, u32 name) {
             if (!is_dtor && is_consteval && !in_runtime()) f->constexpr_kind = 3;
             else if (!in_runtime()) f->constexpr_kind = is_constexpr ? 2 : is_dtor ? 0 : 1;
             f->is_explicit = is_explicit;
+            if (explicit_cond_pos && !in_template_code()) {
+                bool has_incomp = provisional_.contains(sd);
+                if (!has_incomp)
+                    for (const auto& [bsym, ba] : sd->bindings)
+                        if (ba.ty && ba.ty->is_struct() && ba.ty->sd && !ba.ty->sd->complete) { has_incomp = true; break; }
+                if (has_incomp) provisional_explicits_[sd].push_back({f, explicit_cond_pos});
+            }
             f->is_virtual = is_virtual;
             Func* prev_dtor = is_dtor ? sd->dtor : nullptr;
             if (is_dtor) sd->dtor = f, sd->dtor_hidden = hidden;
@@ -3269,7 +3294,8 @@ Type* Parser::class_body(Type* st, u32 name) {
                     SrcLoc loc;
                     void (Parser::*flush)(usize, SrcLoc) = &Parser::global_temps;
                     ~TempFlush() {
-                        if (on) (p->*flush)(mark, loc);
+                        if (p->init_abandoned_) p->init_abandoned_ = false, p->temps_.resize(mark);
+                        else if (on) (p->*flush)(mark, loc);
                     }
                 } temp_flush{this, temps_.size(), dyn, dloc};
                 Override sv_bnd(exc_boundary_, dyn ? live_.size() : exc_boundary_);
@@ -3389,6 +3415,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                         && const_eval_into(g, c, g->data())) {
                         g->has_init = true;
                         g->const_agg = true;
+                        init_abandoned_ = true;
                     } else {
                         push_static_init(g, register_static_dtor(g, constinit_dynamic(g, c, dloc), dloc), dloc, lazy_inst, false);
                     }
@@ -3418,6 +3445,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                     if ((is_constexpr || ds.is_constexpr) && ft->is_class() && const_copy_into(g, init, c)) {
                         g->has_init = true;
                         g->const_agg = true;
+                        init_abandoned_ = true;
                         add_static();
                         continue;
                     }
@@ -3442,6 +3470,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                         if (ft->is_ptr() && !ft->mem_of && (is_constexpr || ds.is_constexpr)
                             && const_eval_into(g, assign(var_ref(g, dloc), init), g->data())) {
                             g->has_init = g->const_agg = true;
+                            init_abandoned_ = true;
                             add_static();
                             continue;
                         }
@@ -3478,6 +3507,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                                }()) {
                         g->data() = std::move(img);
                         g->has_init = true;
+                        commit_const_id_relocs(g);
                     } else {
                         fn_ = global_init_func();
                         Expr* code = elementwise_init(var_ref(g, dloc), c, dloc);
@@ -4070,7 +4100,7 @@ usize Parser::settle_member_nx(Type* ft, Vec<Var*>& params) {
     usize at = exchange(nx_defer_at_, 0);
     Type* nt = exchange(nx_defer_ty_, nullptr);
     if (!nt) fatal(toks_[at].loc(), "internal: a deferred noexcept-specifier without its function type");
-    if (nt == ft && is(Tok::LBrace)) return at;
+    if (nt == ft && (is(Tok::LBrace) || is(Tok::Colon))) return at;
     Override sv_pos(pos_, at);
     Override sv_spec(last_noexcept_spec_, true);
     Override sv_dcv(decl_cv_, decl_cv_);
@@ -4087,10 +4117,11 @@ usize Parser::settle_member_nx(Type* ft, Vec<Var*>& params) {
     return 0;
 }
 
-void Parser::defer_nx(Func* f, Type* cls, usize at, ListRef<Var*> params) {
-    nx_defer_.push_back({f, cls, at, params.vec(), packs_of(f->ty), -1});
+void Parser::defer_nx(Func* f, Type* cls, usize at, ListRef<Var*> params, ThinVec<PlainPair<u32, TArg>> bindings) {
+    bool mem_tmpl = !bindings.empty();
+    nx_defer_.push_back({f, cls, at, params.vec(), packs_of(f->ty), -1, std::move(bindings)});
     f->nx_defer = u32(nx_defer_.size());
-    if (f->cls) ++cls->sd->nx_defer, nx_deferred_[cls->sd][f->method].push_back(f);
+    if (f->cls && !mem_tmpl) ++cls->sd->nx_defer, nx_deferred_[cls->sd][f->method].push_back(f);
 }
 
 bool Parser::eval_nx(NxDefer& d, bool& ne) {
@@ -4098,11 +4129,16 @@ bool Parser::eval_nx(NxDefer& d, bool& ne) {
     bool sv_s = sfinae_, sv_pat = in_pattern_;
     sfinae_ = in_pattern_ = false;
     enter_class_scope(d.cls);
+    if (!d.bindings.empty()) {
+        push_scope();
+        bind_template_params(d.bindings);
+    }
     cur_class_ = d.cls;
     declare_this(d.cls, method_cv(d.f));
     fn_ = global_init_func();
     pos_ = d.at;
     bool evaluated = noexcept_operand(&d.params, d.packs, ne);
+    if (!d.bindings.empty()) pop_scope();
     pop_scope();
     sfinae_ = sv_s, in_pattern_ = sv_pat;
     restore(s);
@@ -4112,7 +4148,7 @@ bool Parser::eval_nx(NxDefer& d, bool& ne) {
 void Parser::resolve_nx(Func* f) {
     NxDefer d = nx_defer_[f->nx_defer - 1];
     f->nx_defer = 0;
-    if (f->cls) --d.cls->sd->nx_defer;
+    if (f->cls && d.bindings.empty()) --d.cls->sd->nx_defer;
     bool ne = true, evaluated = eval_nx(d, ne);
     f->is_noexcept = f->ty->nx = ne;
     f->noexcept_false = !ne;
@@ -4603,7 +4639,9 @@ void Parser::collect_unoverridden_pures(Type* t, Vec<Func*>& out, int depth) {
             bool overridden = false;
             for (Func* m : sd->methods.all()) overridden = overridden || (!m->is_pure && overrides(m, p));
             overridden = overridden || overrides_pure(b.ty, p, 0);
-            bool shared = p->cls && any_of(sd->vbases, [&](const VBase& v) { return v.ty->sd == p->cls->sd; });
+            bool shared = p->cls && any_of(sd->vbases, [&](const VBase& v) {
+                return v.ty->sd == p->cls->sd || is_base_of(p->cls, v.ty, nullptr);
+            });
             for (const BaseSpec& o : sd->bases)
                 if (!overridden && shared && &o != &b && is_base_of(p->cls, o.ty, nullptr))
                     overridden = overrides_pure(o.ty, p, depth + 1);
@@ -4821,7 +4859,7 @@ static bool public_contains(Type* cls, u32 off, Type* complete, Type* t, u32 at)
     return false;
 }
 
-static Vec<Pair<Type*, u32>> poly_subobjects(Type* c) {
+Vec<Pair<Type*, u32>> Parser::poly_subobjects(Type* c) {
     Vec<Pair<Type*, u32>> out{{c, 0}};
     auto f = [&](Type* x, u32 o) {
         for (auto& [t, a] : out)
@@ -4908,9 +4946,9 @@ bool Parser::subobject_downcast(Type* c, Type* from, u32 s, Type* target, u32* a
         && is_base_of(target, c, at);
 }
 
-Expr* Parser::store_class_id(Type* cls, Expr* obj) {
+Expr* Parser::store_class_id(Type* cls, Expr* obj, bool mark_objects) {
     if (!cls->sd->polymorphic) return nullptr;
-    if (!cls->sd->has_objects) cls->sd->has_objects = true, object_classes_.push_back(cls->sd);
+    if (mark_objects && !cls->sd->has_objects) cls->sd->has_objects = true, object_classes_.push_back(cls->sd);
     Expr* r = assign(member(obj, cls->sd->cid_offset, int_type),
                      tag_id_expr(int_lit(word_class_id(cls, cls->sd->cid_offset), int_type), 1, word_class_id(cls, cls->sd->cid_offset)));
     Vec<u32> offs;
@@ -5957,7 +5995,8 @@ Expr* Parser::construct_impl(Type* cls, Expr* obj, Vec<Expr*>& args, SrcLoc loc,
                 return p->is_scalar()
                     || (p->is_struct() && p->sd != at->sd && !(lb && same_type(Types::unqual(lb), Types::unqual(p))));
             }
-            return p->sd != at->sd && !is_base_of(p, at, nullptr) && !is_init_list(p) && !is_function_wrapper(p);
+            return p->sd != at->sd && !is_base_of(p, at, nullptr) && !is_init_list(p) && !is_function_wrapper(p)
+                && !(is_rt_scalar(p) && is_rt_scalar(at));
         });
     }
     if (copy && cxx() && !in_runtime() && !cls->sd->user_class && args[0]->ty->sd == cls->sd) {
@@ -6440,7 +6479,7 @@ Expr* Parser::copy_array(Expr* dst, Expr* src, SrcLoc loc, bool construct, bool 
     if (!dst->is_lvalue() || !is_pure(dst)) seq = comma(seq, pin_address(dst, at, loc));
     if (construct && !nested && at->needs_zero_init())
         seq = comma(seq, bin(ExprKind::Assign, at, dst, mk(ExprKind::InitList, at, loc)));
-    if (cxx() && et->is_class() && at->count > 8) {
+    if (cxx() && (et->is_class() || et->is_owning()) && at->count > 8) {
         bool c = part.src_const && !xv;
         Func* h = copy_array_helper(et, construct, xv, c);
         Expr* d = un(ExprKind::Cast, ptr(et), addr_of(dst));
@@ -6789,7 +6828,7 @@ Expr* Parser::copy_into(Expr* dst, Expr* src, SrcLoc loc, bool construct, InitKi
                 any = true, implicit_one |= !m->is_explicit;
         if (any && !implicit_one) {
             Vec<Expr*> a{src};
-            if (!special_deleted(cls, true, false))
+            if (!special_deleted(cls, true, mv) || !cls->sd->member_templates.empty())
                 if (Expr* c = Parser::construct(cls, dst, a, loc, ik)) return c;
             if (sfinae_fails()) return dst;
             fatal(loc, "no matching constructor for copy-initialization of '{}'", Types::display(cls));
@@ -7361,6 +7400,7 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
         Vec<const Expr*> braced_bases, paren_lists;
         if (!synthesized && accept(Tok::Colon)) {
             auto base_named = [&](u32 sym) -> Type* {
+                if (Type* n = cls->sd->nested_named(sym)) return n;
                 Type* nb = named_base(cls, sym);
                 if (!nb || !cls->sd->tmpl
                     || none_of(cls->sd->tmpl->params, [&](const TParamDef& p) { return p.sym == sym; }))
@@ -7829,7 +7869,7 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
         return true;
     };
     if (f->method == S_dtor && cls->sd->polymorphic && !silent()) {
-        if (Expr* c = store_class_id(cls, this_object(loc))) outer->list().push_back(expr_stmt(c, loc));
+        if (Expr* c = store_class_id(cls, this_object(loc), false)) outer->list().push_back(expr_stmt(c, loc));
     }
     if (f->method == S_dtor && !synthesized && (!f->is_noexcept || (is_ident(S_try) && peek(1).kind == Tok::LBrace))
         && has_exc_ && cxx() && !track_members) {

@@ -1207,15 +1207,31 @@ const Entry* Parser::injected_entry(const void* p, EntryKind k) const {
 }
 
 const Entry* Parser::base_class_name(u32 sym) const {
-    for (Type* c : {cur_class_, body_class_})
-        for (; c && c->is_struct(); c = c->sd->outer)
-            if (Type* b = named_base(c, sym)) return injected_entry(b);
     auto lib_based = [&](Type* c) {
         if (!c || !c->is_class()) return false;
         return c->sd->lib_base || (!c->sd->bases.empty() && const_cast<Parser*>(this)->lib_base_type(c));
     };
     bool may = may_name_nested_type(sym) || lib_based(cur_class_) || lib_based(body_class_);
-    if (const Entry* e = may ? base_member_entry(sym, nullptr) : nullptr) return e;
+    for (Type* c0 : {cur_class_, body_class_})
+        for (Type* c = c0; c && c->is_struct() && c->sd; c = c->sd->outer) {
+            if (may)
+                if (Type* t = c->sd->nested_named(sym)) return injected_entry(t);
+            if (Type* b = named_base(c, sym)) return injected_entry(b);
+            if (may) {
+                Type* t = base_member_type(c, sym, 0, true);
+                if (!t && c->is_class()) {
+                    Parser* self = const_cast<Parser*>(this);
+                    static bool busy = false;
+                    if (Type* lb = busy ? nullptr : c->sd->lib_base ? c->sd->lib_base : self->lib_base_type(c)) {
+                        struct Busy { Busy() { busy = true; } ~Busy() { busy = false; } } b;
+                        t = self->lib_member_type(lb, sym);
+                    }
+                } else if (t && member_name(sym) && const_cast<Parser*>(this)->type_hidden_branched(c, sym, t)) {
+                    t = nullptr;
+                }
+                if (t) return injected_entry(t);
+            }
+        }
     return sym_bit(nested_template_names, sym) ? base_member_template(sym) : nullptr;
 }
 

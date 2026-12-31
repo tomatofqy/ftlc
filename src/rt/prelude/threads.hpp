@@ -1184,6 +1184,11 @@ inline void __ftl_join_check(void* h, bool join) {
   if (!h) __ftl_throw_sys(22);
   if (join && __ftl_tp_of(h) == __ftl_self_tp()) __ftl_throw_sys(35);
 }
+#ifdef _WIN32
+using __ftl_thread_native_handle = void*;
+#else
+using __ftl_thread_native_handle = unsigned long;
+#endif
 #define __FTL_THREAD_JOIN                                                                                              \
   bool joinable() const noexcept { return __h != nullptr; }                                                            \
   void join() {                                                                                                        \
@@ -1197,8 +1202,8 @@ inline void __ftl_join_check(void* h, bool join) {
     __h = nullptr;                                                                                                     \
   }                                                                                                                    \
   id get_id() const noexcept { return id(__h ? (long)__ftl_tp_of(__h) : 0); }                                         \
-  using native_handle_type = void*;                                                                                    \
-  native_handle_type native_handle() { return __h; }                                                                   \
+  using native_handle_type = __ftl_thread_native_handle;                                                               \
+  native_handle_type native_handle() { return (native_handle_type)__h; }                                               \
   static unsigned hardware_concurrency() noexcept { return __ftl_hw_threads(); }
 struct thread {
   struct id {

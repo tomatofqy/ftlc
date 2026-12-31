@@ -271,6 +271,7 @@ struct Options {
     bool strip = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
+    bool char8_t_on = true;
     bool compile_only = false;
     bool syntax_only = false;
     u8 test_crash = 0;
@@ -1034,7 +1035,8 @@ Options parse_args(int argc, char** argv) {
                          || flag == "--as-needed" || flag == "--no-as-needed"
                          || flag == "--start-group" || flag == "--end-group"
                          || flag == "-(" || flag == "-)"
-                         || flag == "-Bstatic" || flag == "-Bdynamic")
+                         || flag == "-Bstatic" || flag == "-Bdynamic"
+                         || flag == "--allow-multiple-definition")
                     o.wl_order_flags.push_back({o.inputs.size(), String(flag)});
                 else if (flag == "-rpath" || flag == "--rpath" || flag == "-R") {
                     if (e < a.size()) {
@@ -1112,6 +1114,7 @@ Options parse_args(int argc, char** argv) {
                  || f_switch("strict-overflow", o.link.wrapv, false) || f_switch("rounding-math", o.link.rounding_math)
                  || f_switch("unsigned-char", o.link.unsigned_char) || f_switch("signed-char", o.link.unsigned_char, false)
                  || f_switch("gnu89-inline", o.gnu89_inline)
+                 || f_switch("char8_t", o.char8_t_on)
                  || f_switch("common", o.link.common)
                  || f_switch("ir-link", o.ir_link)
                  || f_switch("ir-obj", o.ir_obj)) {
@@ -3693,6 +3696,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Ftl::c_before_c23 = opt.c_before_c23;
     Ftl::c_stdc_version = opt.c_stdc_version;
     Ftl::gnu89_inline = opt.gnu89_inline;
+    Ftl::char8_t_on = opt.char8_t_on;
     Ftl::fcommon = opt.link.common, Ftl::unit_common = unit_common.empty() ? nullptr : &unit_common;
     Ftl::unit_contracts = unit_contracts.empty() ? nullptr : &unit_contracts;
     Ftl::macro_prefix_map = opt.macro_prefix_map;

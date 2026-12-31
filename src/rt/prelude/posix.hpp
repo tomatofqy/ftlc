@@ -751,6 +751,99 @@ struct ip_mreq_source { struct in_addr imr_multiaddr, imr_interface, imr_sourcea
 #endif
 struct group_req { unsigned int gr_interface; struct sockaddr_storage gr_group; };
 struct group_source_req { unsigned int gsr_interface; struct sockaddr_storage gsr_group, gsr_source; };
+//@section-cr net/ethernet.h netinet/ether.h netinet/if_ether.h
+struct ether_header {
+  unsigned char ether_dhost[6];
+  unsigned char ether_shost[6];
+  unsigned short ether_type;
+};
+//@section-cr netinet/ip.h
+struct iphdr {
+  unsigned int ihl : 4;
+  unsigned int version : 4;
+  unsigned char tos;
+  unsigned short tot_len;
+  unsigned short id;
+  unsigned short frag_off;
+  unsigned char ttl;
+  unsigned char protocol;
+  unsigned short check;
+  unsigned int saddr;
+  unsigned int daddr;
+};
+//@section-cr netinet/ip6.h
+struct ip6_hdr {
+  union {
+    struct {
+      unsigned int ip6_flow;
+      unsigned short ip6_plen;
+      unsigned char ip6_nxt;
+      unsigned char ip6_hlim;
+    };
+    struct {
+      unsigned int ip6_un1_flow;
+      unsigned short ip6_un1_plen;
+      unsigned char ip6_un1_nxt;
+      unsigned char ip6_un1_hlim;
+    } ip6_un1;
+    unsigned char ip6_vfc;
+  };
+  struct in6_addr ip6_src;
+  struct in6_addr ip6_dst;
+};
+//@section-cr resolv.h arpa/nameser.h
+enum __ns_sect { ns_s_qd = 0, ns_s_zn = 0, ns_s_an = 1, ns_s_pr = 1, ns_s_ns = 2, ns_s_ud = 2, ns_s_ar = 3, ns_s_max = 4 };
+typedef enum __ns_sect ns_sect;
+enum __ns_type { ns_t_invalid = 0, ns_t_a = 1, ns_t_ns = 2, ns_t_cname = 5, ns_t_soa = 6, ns_t_ptr = 12, ns_t_mx = 15, ns_t_txt = 16, ns_t_aaaa = 28, ns_t_srv = 33, ns_t_any = 255 };
+typedef enum __ns_type ns_type;
+enum __ns_class { ns_c_invalid = 0, ns_c_in = 1, ns_c_chaos = 3, ns_c_hs = 4, ns_c_none = 254, ns_c_any = 255 };
+typedef enum __ns_class ns_class;
+typedef struct __ns_msg {
+  const unsigned char *_msg, *_eom;
+  unsigned short _id, _flags, _counts[4];
+  const unsigned char *_sections[4];
+  ns_sect _sect;
+  int _rrnum;
+  const unsigned char *_msg_ptr;
+} ns_msg;
+typedef struct __ns_rr {
+  char name[1025];
+  unsigned short type;
+  unsigned short rr_class;
+  unsigned int ttl;
+  unsigned short rdlength;
+  const unsigned char* rdata;
+} ns_rr;
+static inline unsigned short ns_msg_id(ns_msg h) { return h._id; }
+static inline const unsigned char* ns_msg_base(ns_msg h) { return h._msg; }
+static inline const unsigned char* ns_msg_end(ns_msg h) { return h._eom; }
+static inline long ns_msg_size(ns_msg h) { return h._eom - h._msg; }
+static inline unsigned short ns_msg_count(ns_msg h, ns_sect s) { return h._counts[s]; }
+static inline const char* ns_rr_name(ns_rr r) { return r.name[0] ? r.name : "."; }
+static inline ns_type ns_rr_type(ns_rr r) { return (ns_type)r.type; }
+static inline ns_class ns_rr_class(ns_rr r) { return (ns_class)r.rr_class; }
+static inline unsigned int ns_rr_ttl(ns_rr r) { return r.ttl; }
+static inline unsigned short ns_rr_rdlen(ns_rr r) { return r.rdlength; }
+static inline const unsigned char* ns_rr_rdata(ns_rr r) { return r.rdata; }
+static inline int res_init(void) { return 0; }
+static inline int res_search(const char* dname, int cls, int type, unsigned char* ans, int anslen) {
+  (void)dname; (void)cls; (void)type; (void)ans; (void)anslen;
+  return -1;
+}
+static inline int res_query(const char* dname, int cls, int type, unsigned char* ans, int anslen) {
+  (void)dname; (void)cls; (void)type; (void)ans; (void)anslen;
+  return -1;
+}
+static inline int ns_initparse(const unsigned char* msg, int msglen, ns_msg* handle) {
+  (void)msg; (void)msglen;
+  if (handle) memset(handle, 0, sizeof(*handle));
+  return -1;
+}
+static inline int ns_parserr(ns_msg* handle, ns_sect section, int rrnum, ns_rr* rr) {
+  (void)handle; (void)section; (void)rrnum;
+  if (rr) memset(rr, 0, sizeof(*rr));
+  return -1;
+}
 //@section-cr netdb.h libintl.h
 struct protoent { char* p_name; char** p_aliases; int p_proto; };
 struct servent { char* s_name; char** s_aliases; int s_port; char* s_proto; };
@@ -891,6 +984,16 @@ struct tcp_info {
   unsigned int tcpi_rcv_rtt;
   unsigned int tcpi_rcv_space;
   unsigned int tcpi_total_retrans;
+};
+struct tcphdr {
+  unsigned short source;
+  unsigned short dest;
+  unsigned int seq;
+  unsigned int ack_seq;
+  unsigned short res1 : 4, doff : 4, fin : 1, syn : 1, rst : 1, psh : 1, ack : 1, urg : 1, res2 : 2;
+  unsigned short window;
+  unsigned short check;
+  unsigned short urg_ptr;
 };
 //@section-cr unistd.h
 char* getpass(const char* prompt) {

@@ -50,7 +50,7 @@ void Parser::finish_gates() {
                 more = true;
             } else ++i;
         auto it = runtime_.find("__ftl_thread_create");
-        bool threads = it != runtime_.end() && it->second->body;
+        bool threads = parse_setup.ir_unit_mode || (it != runtime_.end() && it->second->body);
         if (threads && !thr_gated_.empty()) {
             for (Func* f : thr_gated_) lazy_queue_.push_back(f), f->gated = false;
             thr_gated_.clear();
@@ -483,6 +483,26 @@ Expr* Parser::to_i128(Expr* e, Type* t) {
         if (Expr* c = bigint_relit(e, t, false, loc)) return c;
     if (is_i128(e->ty)) return e->ty == t ? e : wrap128(reinterpret128(e, t));
     e = rvalue(e);
+    if (cxx() && e->ty->is_class() && !is_i128(e->ty) && !is_sf(e->ty)) {
+        if (Expr* c = class_conversion(e, t)) return c;
+        instantiate_conversion(e->ty, t);
+        Func* pick = nullptr;
+        Type* pr = nullptr;
+        bool ambiguous = class_or_base(e->ty, [&](Type* c) {
+            for (Func* m : method_index(c->sd)->conversions) {
+                Type* r = m->ty->base && m->ty->base->kind == TypeKind::Ref ? m->ty->base->base : m->ty->base;
+                if (!r || m->is_explicit || !(r->is_arith() || is_i128(r) || is_sf(r))) continue;
+                if (pick && !same_type(Types::unqual(r), pr) && !in_runtime()) return true;
+                if (!pick) pick = m, pr = Types::unqual(r);
+            }
+            return false;
+        });
+        if (ambiguous) {
+            if (sfinae_fails()) return bigint_lit(0, false, t, loc);
+            fatal(loc, "conversion from '{}' to '{}' is ambiguous", Types::display(e->ty), Types::display(t));
+        }
+        if (pick) return to_i128(conversion_call(pick, e, loc), t);
+    }
     if (ConstVal c; fold_wide() && e->ty->is_integer() && (c = const_value(e, ConstVal::Ice)).kind == ConstVal::Int)
         return bigint_lit(c.i, !e->ty->is_unsigned(), t, loc);
     if (ConstVal c; fold_wide() && e->ty->is_float() && !is_sf(e->ty) && bi_limbs(t) == 2
@@ -1112,7 +1132,7 @@ Expr* Parser::cast_full(Expr* e, Type* to, bool expl) {
             if (is_cplx(e->ty) && (to->is_arith() || is_rt_scalar(to))) return cast(cplx_part(e, 0), to);
         }
         if (!(e->ty == to) && to->kind != TypeKind::Ref) {
-            if (is_i128(to) && (e->ty->is_arith() || is_i128(e->ty))) return to_i128(e, to);
+            if (is_i128(to) && (e->ty->is_arith() || is_i128(e->ty) || (cxx() && e->ty->is_class() && !is_sf(e->ty)))) return to_i128(e, to);
             if (is_i128(e->ty) && to->is_scalar()) return i128_to_scalar(e, to);
         }
     }
@@ -1216,9 +1236,16 @@ Expr* Parser::cast_full(Expr* e, Type* to, bool expl) {
 }
 
 Expr* Parser::scalar_cast(Expr* e, Type* to) {
-    if (e->kind == ExprKind::Int && to->is_integer() && !(e->ty->is_ptr() && e->ty->base->kind == TypeKind::Func))
-        return int_lit(wrap_int(e->ival, to), to, e->loc);
-    if (e->kind == ExprKind::Int && to->kind == TypeKind::Ptr) return int_lit(e->ival, to, e->loc);
+    if (e->kind == ExprKind::Int && to->is_integer() && !(e->ty->is_ptr() && e->ty->base->kind == TypeKind::Func)) {
+        Expr* r = int_lit(wrap_int(e->ival, to), to, e->loc);
+        if (e->id_reloc && to->kind != TypeKind::Bool && to->size >= 4) r->id_reloc = e->id_reloc;
+        return r;
+    }
+    if (e->kind == ExprKind::Int && to->kind == TypeKind::Ptr) {
+        Expr* r = int_lit(e->ival, to, e->loc);
+        r->id_reloc = e->id_reloc;
+        return r;
+    }
     if (rounding_math && fn_ && !static_init_ && to->is_float()
         && ((e->kind == ExprKind::Int && !int_to_fp_exact(e->ival, e->ty->is_unsigned(), to->kind == TypeKind::Float))
             || (e->kind == ExprKind::Float && to->kind == TypeKind::Float && !std::isnan(e->fval)

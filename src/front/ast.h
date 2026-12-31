@@ -550,6 +550,7 @@ struct Expr {
     bool moved = false;
     bool vec_elem : 1 = false;
     bool eager_select : 1 = false;
+    u8 id_reloc : 3 = 0; // 0=none, 1=FuncId, 2=ClassId, 3=ExcTypeId, 4=CallableId
     SrcLoc loc;
     Type* ty;
     union {
@@ -829,7 +830,6 @@ struct Program {
     Vec<u32> asm_defs, asm_undefs;
 
     struct IRLinkData {
-        UnorderedMap<const Expr*, Pair<u8, i64>> expr_relocs; // 0=FuncId, 1=ClassId, 2=ExcTypeId
         struct GlobIdReloc {
             Var* g;
             u32 offset;
@@ -838,10 +838,12 @@ struct Program {
             i64 local_id;
         };
         Vec<GlobIdReloc> global_id_relocs;
+        UnorderedMap<const Var*, Vec<GlobIdReloc>> var_id_relocs;
         struct FuncInfo {
             String link_sym;
             String disp_key;
             String aux_key;
+            Vec<Pair<u16, String>> fp_params;
             Func* default_fn = nullptr;
             u32 cid_offset = 0;
             u32 init_prio = 65536;

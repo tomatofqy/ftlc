@@ -3370,17 +3370,18 @@ void Parser::type_key_to(Type* t, String& k) {
                 k += std::to_string(t->sd->local_id);
             } else {
                 StructDef* sd = t->sd;
-                if (sd->key_text.empty() || sd->key_name != sd->name || sd->key_ns != sd->ns) {
+                u32 nm = sd->linkage_name ? sd->linkage_name : sd->name;
+                if (sd->key_text.empty() || sd->key_name != nm || sd->key_ns != sd->ns) {
                     sd->key_text.clear();
                     if (sd->shadows_lib) sd->key_text += "::";
                     ns_prefix_to(sd->ns, sd->key_text);
-                    sd->key_text += interner().name(sd->name);
-                    sd->key_name = sd->name, sd->key_ns = sd->ns;
+                    sd->key_text += interner().name(nm);
+                    sd->key_name = nm, sd->key_ns = sd->ns;
                 }
                 k += sd->key_text;
             }
             static const u32 anon_sym = interner().intern("__anon_struct");
-            if (t->sd->name == anon_sym) append_key_id(k, t->sd);
+            if (t->sd->name == anon_sym && !t->sd->linkage_name) append_key_id(k, t->sd);
             return;
         case TypeKind::String: k += "string"; return;
         case TypeKind::Long:
@@ -3427,8 +3428,11 @@ void Parser::type_key_to(Type* t, String& k) {
             return;
         case TypeKind::Dep:
             if (t->tmpl && t->count != Type::ctad_count) {
-                k += "tt:", k += interner().name(t->tmpl->name);
-                append_key_id(k, t->tmpl);
+                k += "tt:";
+                if (t->tmpl->owner) type_key_to(t->tmpl->owner, k), k += "::";
+                else if (t->tmpl->ns) k += ns_qual_name(t->tmpl->ns, 0);
+                else if (t->tmpl->runtime) k += "std::";
+                k += interner().name(t->tmpl->name);
                 k += '<';
                 for (Type* e : t->params) {
                     if (e) type_key_to(e, k);
@@ -3471,8 +3475,11 @@ void Parser::targ_key_rare(const TArg& a, String& k) {
         return;
     }
     if (TemplateDef* t = a.tt()) {
-        k += "tt:", k += interner().name(t->name);
-        append_key_id(k, t);
+        k += "tt:";
+        if (t->owner) type_key_to(t->owner, k), k += "::";
+        else if (t->ns) k += ns_qual_name(t->ns, 0);
+        else if (t->runtime) k += "std::";
+        k += interner().name(t->name);
         return;
     }
     if (Func* f = a.fn()) {
@@ -4876,7 +4883,8 @@ static bool structural(const Type* t) {
 
 bool Parser::const_copy_into(Var* g, Expr* init, Expr* c) {
     Var* src = init->kind == ExprKind::Var ? init->var : nullptr;
-    if (!src || !src->global || !src->const_agg || !src->has_init || !src->crelocs().empty() || src->cdata().size() != src->ty->size)
+    if (!src || !src->global || !src->const_agg || !src->has_init || !src->crelocs().empty() || src->cdata().size() != src->ty->size
+        || (prog_.ir_link && prog_.ir_link->var_id_relocs.contains(src)))
         return const_eval_into(g, c, g->data());
     Type* tys[2] = {g->ty, init->ty};
     String key(reinterpret_cast<const char*>(tys), sizeof tys);
@@ -4888,7 +4896,8 @@ bool Parser::const_copy_into(Var* g, Expr* init, Expr* c) {
         return true;
     }
     if (!const_eval_into(g, c, g->data())) return false;
-    if (g->crelocs().empty() && !ce_identity_) copy_values_.emplace(std::move(key), g->data());
+    if (g->crelocs().empty() && !ce_identity_ && !(prog_.ir_link && prog_.ir_link->var_id_relocs.contains(g)))
+        copy_values_.emplace(std::move(key), g->data());
     return true;
 }
 
@@ -5369,12 +5378,13 @@ bool Parser::lib_instance_waits(const TemplateDef* td, const Vec<TArg>& args) co
     if (td->is_class && !nested_pending_.empty() && any_of(args, [&](const TArg& a) { return waits_for_outer(a.ty); }))
         return true;
     if (in_runtime() && !naming_alias_) return false;
-    if (naming_alias_ && decl_types_lazy_ && defining_.empty() && td->is_class && any_of(args, [](const TArg& a) {
-            return a.ty && a.ty->is_struct() && a.ty->sd && a.ty->sd->user_class;
+    static const u32 il_sym = interner().intern("initializer_list");
+    if ((naming_alias_ || decl_types_lazy_) && td->is_class && td->name != il_sym && any_of(args, [&](const TArg& a) {
+            const Type* t = library_arg_type(a);
+            return t && t->is_struct() && t->sd && ((naming_alias_ && defining_.empty() && t->sd->user_class) || !t->sd->complete);
         }))
         return true;
     if (in_runtime()) return false;
-    static const u32 il_sym = interner().intern("initializer_list");
     if (td->is_class && td->name != il_sym && (!lazy_insts_.empty() || !nested_pending_.empty()))
         for (const TArg& a : args) {
             const Type* t = library_arg_type(a);
@@ -6804,7 +6814,10 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
             if (td->is_ctor) {
                 skip_to_ctor_name();
                 next();
+                nx_defer_ok_ = !td->runtime && !in_pattern_;
                 declarator(void_type, nullptr, &params);
+                nx_defer_ok_ = false;
+                nx_defer_at_ = 0, nx_defer_ty_ = nullptr;
             } else if (conversion_template_head(td, &explicit_conv)) {
                 u32 name;
                 conversion_declarator(&name, &params);
@@ -6870,6 +6883,7 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
         u32 name = td->name;
         bool is_static = false, xobj = false, is_inline = false;
         bool explicit_conv = false, is_consteval = false, is_constexpr = false;
+        usize nx_at = 0;
         auto consteval_before = [&](usize head) {
             for (usize i = head; i < pos_; ++i) {
                 is_consteval |= toks_[i].kind == Tok::Ident && toks_[i].sym == S_consteval;
@@ -6903,7 +6917,10 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
             explicit_as_declared([&] { return skip_to_ctor_name(true); });
             consteval_before(head);
             next();
+            nx_defer_ok_ = !td->runtime && !in_pattern_ && !member_spec;
             ty = declarator(void_type, nullptr, &params);
+            nx_defer_ok_ = false;
+            nx_at = nx_defer_at_ ? settle_member_nx(ty, params) : 0;
             bool rest_default = true;
             for (usize i = 1; i < params.size(); ++i) rest_default &= params[i]->dflt_pos != 0;
             if (!params.empty() && rest_default && params[0]->ty->kind == TypeKind::Ref && params[0]->ty->copy_in
@@ -6933,7 +6950,8 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
         if (((td->def && td->def->pos != td->pos) || member_spec) && ty->kind == TypeKind::Func) decl_defaults(td, args, params);
         if (ty->kind != TypeKind::Func) return no_candidate();
         Func* f = make_method(td->owner, td->is_ctor ? td->owner->sd->name : name, ty, params, is_static);
-        f->strict_noexcept = last_noexcept_strict_ && !td->runtime;
+        if (nx_at) defer_nx(f, td->owner, nx_at, params, b);
+        else f->strict_noexcept = last_noexcept_strict_ && !td->runtime;
         f->access = td->access;
         declaration_attrs(f, decl_from);
         bool in_class_too = td->def && !member_spec && !(td->owner->sd->tmpl && (!td->def->outer || td->def->outer->params.empty()));
@@ -7526,9 +7544,11 @@ bool Parser::deduce_impl(TemplateDef* td, Vec<Expr*>& args, Vec<TArg>& out, Dedu
     for (usize i = 0; i < td->params.size() && i < explicit_n; ++i)
         if (const TParamDef& p = td->params[i]; !p.is_pack && (p.is_template ? !out[i].tt() : out[i].tt() && !out[i].ty))
             return false;
+    if (td->constraints() && !check_constraints_impl(td, out, why)) return false;
+    if (why) why->kind = DeduceWhy::Substitution;
     if (!td->guide_ret && !(td->is_ctor && !td->owner) && signature_may_fail(td, &out) && !instantiate_func(td, out)) return false;
     if (why) why->kind = DeduceWhy::None;
-    return !td->constraints() || check_constraints_impl(td, out, why);
+    return true;
 }
 
 bool Parser::deduce_call_args(TemplateDef* td, Vec<Expr*>& args, Vec<TArg>& out, TBound& bound, u64 given_bits,

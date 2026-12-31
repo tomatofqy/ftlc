@@ -1137,7 +1137,7 @@ const HeaderInt* find_header_int(StringView name) {
         {"S_IRWXO", 07}, {"S_IROTH", 04}, {"S_IWOTH", 02}, {"S_IXOTH", 01}, {"DT_UNKNOWN", 0}, {"DT_FIFO", 1},
         {"DT_CHR", 2}, {"DT_DIR", 4}, {"DT_BLK", 6}, {"DT_REG", 8}, {"DT_LNK", 10}, {"DT_SOCK", 12}, {"POLLIN", 1},
         {"POLLPRI", 2}, {"POLLOUT", 4}, {"POLLERR", 8}, {"POLLHUP", 16},
-        {"IFNAMSIZ", 16}, {"IF_NAMESIZE", 16},
+        {"IFNAMSIZ", 16}, {"IF_NAMESIZE", 16}, {"ETH_ALEN", 6}, {"ETHERTYPE_IP", 0x0800}, {"ETHERTYPE_ARP", 0x0806}, {"ETHERTYPE_IPV6", 0x86dd},
         {"AF_UNSPEC", 0}, {"AF_UNIX", 1}, {"AF_LOCAL", 1}, {"AF_INET", 2}, {"AF_INET6", 10}, {"AF_NETLINK", 16},
         {"AF_PACKET", 17}, {"PF_UNSPEC", 0}, {"PF_UNIX", 1}, {"PF_LOCAL", 1}, {"PF_INET", 2}, {"PF_INET6", 10},
         {"PF_NETLINK", 16}, {"PF_PACKET", 17}, {"SOL_IP", 0}, {"SOL_TCP", 6}, {"SOL_UDP", 17}, {"SOL_IPV6", 41},
@@ -1475,7 +1475,8 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm, bool u
                     "bit_AVX512VPOPCNTDQ (1 << 14)\nbit_LAHF_LM (1 << 0)\n");
     }
 #endif
-    if (included("endian.h") || included("sys/types.h") || included("netinet/in.h") || included("arpa/inet.h"))
+    if (included("endian.h") || included("sys/types.h") || included("netinet/in.h") || included("arpa/inet.h")
+        || included("stdlib.h") || included("cstdlib") || included("stdexcept") || included("algorithm"))
         fn("htobe16(x) __builtin_bswap16(x)\nbe16toh(x) __builtin_bswap16(x)\nhtole16(x) ((unsigned short)(x))\n"
            "le16toh(x) ((unsigned short)(x))\nhtobe32(x) __builtin_bswap32(x)\nbe32toh(x) __builtin_bswap32(x)\n"
            "htole32(x) ((unsigned int)(x))\nle32toh(x) ((unsigned int)(x))\nhtobe64(x) __builtin_bswap64(x)\n"
@@ -1493,7 +1494,21 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm, bool u
 #endif
     if (included("unistd.h")) {
         intm("_POSIX_TIMERS", 200809);
+        intm("_SC_LEVEL1_ICACHE_SIZE", 185);
+        intm("_SC_LEVEL1_ICACHE_ASSOC", 186);
+        intm("_SC_LEVEL1_ICACHE_LINESIZE", 187);
+        intm("_SC_LEVEL1_DCACHE_SIZE", 188);
+        intm("_SC_LEVEL1_DCACHE_ASSOC", 189);
         intm("_SC_LEVEL1_DCACHE_LINESIZE", 190);
+        intm("_SC_LEVEL2_CACHE_SIZE", 191);
+        intm("_SC_LEVEL2_CACHE_ASSOC", 192);
+        intm("_SC_LEVEL2_CACHE_LINESIZE", 193);
+        intm("_SC_LEVEL3_CACHE_SIZE", 194);
+        intm("_SC_LEVEL3_CACHE_ASSOC", 195);
+        intm("_SC_LEVEL3_CACHE_LINESIZE", 196);
+        intm("_SC_LEVEL4_CACHE_SIZE", 197);
+        intm("_SC_LEVEL4_CACHE_ASSOC", 198);
+        intm("_SC_LEVEL4_CACHE_LINESIZE", 199);
         if constexpr (target_os_macos) text("_POSIX_THREAD_ATTR_STACKSIZE 200112L\n");
         text("_POSIX_VERSION 200809L\n_POSIX_THREADS 200809L\n_POSIX_MONOTONIC_CLOCK 0\n_XOPEN_VERSION 700\n");
     }

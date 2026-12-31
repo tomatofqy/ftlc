@@ -254,6 +254,7 @@ void write_func_header(BinWriter& w, const Function& f, const FuncLinkMeta& fm) 
     if (!f.blocks.empty()) mflags |= 1u << 7;
     if (fm.fp_can_wide) mflags |= 1u << 8;
     if (fm.is_extern_c) mflags |= 1u << 9;
+    if (!fm.fp_params.empty()) mflags |= 1u << 10;
     w.u16v(mflags);
     if (fm.disp_kind != DispKind::None) {
         w.str(fm.disp_key);
@@ -263,6 +264,10 @@ void write_func_header(BinWriter& w, const Function& f, const FuncLinkMeta& fm) 
         w.u8v(fm.self_param);
     }
     if (fm.is_tu_init) w.u32v(fm.init_prio);
+    if (!fm.fp_params.empty()) {
+        w.u16v(u16(fm.fp_params.size()));
+        for (const auto& [pidx, sk] : fm.fp_params) w.u16v(pidx), w.str(sk);
+    }
 
     w.u8v(u8(f.ret_ty));
     w.u32v(u32(f.params.size()));
@@ -491,6 +496,15 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
             fh.meta.self_param = r.u8v();
         }
         if (fh.meta.is_tu_init) fh.meta.init_prio = r.u32v();
+        if ((mf & (1u << 10)) != 0) {
+            u16 nfp = r.u16v();
+            fh.meta.fp_params.reserve(nfp);
+            for (u16 k = 0; k < nfp; ++k) {
+                u16 pi = r.u16v();
+                String sk = r.str();
+                fh.meta.fp_params.push_back({pi, std::move(sk)});
+            }
+        }
 
         fh.ret_ty = Ty(r.u8v());
         u32 np = r.u32v();
@@ -712,6 +726,7 @@ struct RemapCtx {
     const UnorderedMap<i32, i32>* exc_id_map = nullptr;
     const UnorderedMap<i64, i64>* call_id_map = nullptr;
     const ParsedUnit* pu = nullptr;
+    Vec<Pair<Inst*, i64>>* fp_consts = nullptr;
 };
 
 bool materialize_func_body(Function* f, const ParsedFuncHeader& fh, u32 local_fn_idx, const RemapCtx& ctx) {
@@ -811,6 +826,8 @@ bool materialize_func_body(Function* f, const ParsedFuncHeader& fh, u32 local_fn
                     i64 raw = arg & ~asm_blob_dual;
                     if (raw >= 0 && usize(raw) < ctx.str_map->size())
                         inst->imm = asm_imm(asm_imm_kind(inst->imm), i64((*ctx.str_map)[usize(raw)]) | dual);
+                } else if (inst->op == Op::Syscall && asm_imm_kind(inst->imm) == AsmOp::ConstantP) {
+                    f->constant_p = true;
                 }
             }
             u32 nops = r.u32v();
@@ -838,8 +855,10 @@ bool materialize_func_body(Function* f, const ParsedFuncHeader& fh, u32 local_fn
             Inst* inst = inst_by_id[usize(rel.inst_id)];
             if (!inst || inst->op != Op::Const) continue;
             if (rel.kind == IdRelocKind::FuncId) {
-                if (auto jt = ctx.fp_id_map->find(rel.local_id); jt != ctx.fp_id_map->end())
+                if (auto jt = ctx.fp_id_map->find(rel.local_id); jt != ctx.fp_id_map->end()) {
                     inst->imm = jt->second;
+                    if (ctx.fp_consts && jt->second > 0) ctx.fp_consts->push_back({inst, jt->second});
+                }
             } else if (rel.kind == IdRelocKind::ClassId) {
                 if (auto jt = ctx.cid_map->find(i32(rel.local_id)); jt != ctx.cid_map->end())
                     inst->imm = jt->second;
@@ -873,6 +892,14 @@ Inst* append_inst(Function* f, Block* b, Op op, Ty ty, InitList<Inst*> ops = {},
     for (Inst* o : ops) i->ops.push_back(o);
     b->append(i);
     return i;
+}
+
+// Sort switch_cases in ascending unsigned u64 order (required by x64 binary-search lowering) and emit Op::Switch.
+void finalize_switch(Function* d, Block* blk, Inst* key, u32 sw_idx = 0) {
+    const SwitchTable& st = d->switches[sw_idx];
+    std::sort(d->switch_cases.begin() + st.begin, d->switch_cases.begin() + st.end,
+              [](const SwitchCase& a, const SwitchCase& b) { return a.lo < b.lo; });
+    append_inst(d, blk, Op::Switch, Ty::None, {key}, i64(sw_idx));
 }
 
 void link_edge(Block* from, Block* to) {
@@ -1013,7 +1040,7 @@ void synth_fp_dispatcher(Function* d, const Vec<Pair<i64, Function*>>& arms, boo
             append_inst(d, cb, Op::Ret, Ty::None, {rv});
         }
     }
-    append_inst(d, entry, Op::Switch, Ty::None, {id_val}, 0);
+    finalize_switch(d, entry, id_val, 0);
     d->dispatch_targets = u16(std::min<usize>(0xffff, arms.size()));
 }
 
@@ -1100,7 +1127,7 @@ void synth_fp_wide(Function* d, const Vec<Pair<i64, Function*>>& arms, bool sse_
         }
         append_inst(d, cb, Op::Ret, Ty::None, {rv});
     }
-    append_inst(d, entry, Op::Switch, Ty::None, {id_val}, 0);
+    finalize_switch(d, entry, id_val, 0);
 }
 
 // Emit dynamic pointer adjustment across virtual base boundaries (matches Parser::rebase).
@@ -1235,7 +1262,7 @@ void synth_virtual_dispatcher(Function* d, u32 cid_offset, u8 self_param,
         d->switch_cases.push_back({u64(u32(arm.cid)), u64(u32(arm.cid)), succ_idx});
         emit_call_arm(cb, arm.target, arm.this_delta, arm.rebase, arm.covar_delta, arm.covar_is_ptr);
     }
-    append_inst(d, entry, Op::Switch, Ty::None, {cid}, 0);
+    finalize_switch(d, entry, cid, 0);
 }
 
 void synth_callable_mgr(Function* d, const Vec<Pair<i64, Function*>>& arms) {
@@ -1267,7 +1294,7 @@ void synth_callable_mgr(Function* d, const Vec<Pair<i64, Function*>>& arms) {
         cb->append(call);
         append_inst(d, cb, Op::Ret, Ty::None, {call});
     }
-    append_inst(d, entry, Op::Switch, Ty::None, {id_val}, 0);
+    finalize_switch(d, entry, id_val, 0);
 }
 
 struct DynCastArm {
@@ -1307,7 +1334,7 @@ void synth_dyncast_dispatcher(Function* d, const Vec<DynCastArm>& arms, i64 defa
             append_inst(d, cb, Op::Ret, Ty::None, {ov});
         }
     }
-    append_inst(d, entry, Op::Switch, Ty::None, {cid}, 0);
+    finalize_switch(d, entry, cid, 0);
 }
 
 
@@ -1333,7 +1360,7 @@ void synth_dynsize_dispatcher(Function* d, const Vec<Pair<i32, u32>>& arms, u32 
         Inst* sv = append_inst(d, cb, Op::Const, Ty::I64, {}, i64(sz));
         append_inst(d, cb, Op::Ret, Ty::None, {sv});
     }
-    append_inst(d, entry, Op::Switch, Ty::None, {cid}, 0);
+    finalize_switch(d, entry, cid, 0);
 }
 
 
@@ -1368,7 +1395,7 @@ void synth_del_dispatcher(Function* d, const Vec<Pair<i32, Function*>>& arms) {
         Inst* one = append_inst(d, cb, Op::Const, d->ret_ty, {}, 1);
         append_inst(d, cb, Op::Ret, Ty::None, {one});
     }
-    append_inst(d, entry, Op::Switch, Ty::None, {cid}, 0);
+    finalize_switch(d, entry, cid, 0);
 }
 
 
@@ -1396,7 +1423,7 @@ void synth_dyn_typeid(Function* d, const Vec<Pair<i32, i32>>& arms) {
         Inst* ga = append_inst(d, cb, Op::GlobalAddr, Ty::I64, {}, i64(gidx));
         append_inst(d, cb, Op::Ret, Ty::None, {ga});
     }
-    append_inst(d, entry, Op::Switch, Ty::None, {cid}, 0);
+    finalize_switch(d, entry, cid, 0);
 }
 
 
@@ -1461,7 +1488,7 @@ void synth_exc_isa(Function* d, const UnorderedMap<i32, Vec<Pair<i32, i64>>>& ma
             cur = next;
         }
     }
-    append_inst(d, sw_blk, Op::Switch, Ty::None, {tv}, i64(outer_sw));
+    finalize_switch(d, sw_blk, tv, outer_sw);
 }
 
 // Synthesize __ftl_exc_free(i64 obj, i64 ty) -> void
@@ -1510,7 +1537,7 @@ void synth_exc_free(Function* d, const Vec<Pair<i32, Pair<Function*, u32>>>& ent
         }
         emit_free(cb, info.second);
     }
-    append_inst(d, entry, Op::Switch, Ty::None, {fty}, 0);
+    finalize_switch(d, entry, fty, 0);
 }
 
 void synth_call_seq(Function* f, const Vec<Function*>& callees) {
@@ -1927,6 +1954,15 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             }
         }
     }
+    Vec<String> undef_global_sym(out.globals.size());
+    for (const auto& [key, gw] : glob_sym) {
+        if (gw.kind == LinkKind::ExternDecl && !out.globals[usize(gw.out_idx)].external_import
+            && !key.empty() && !key.starts_with("__start_") && !key.starts_with("__stop_")
+            && !key.starts_with("__ftl_") && key != "environ" && key != "stdin" && key != "stdout"
+            && key != "stderr" && key != "errno") {
+            undef_global_sym[usize(gw.out_idx)] = key;
+        }
+    }
     for (usize u = 0; u < n_units; ++u) {
         if (units[u].exc_flag_global >= 0 && usize(units[u].exc_flag_global) < glob_maps[u].size()) {
             out.exc_flag = glob_maps[u][usize(units[u].exc_flag_global)];
@@ -1942,6 +1978,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         u32 def_local = UINT32_MAX;
         bool has_body = false;
         bool is_extern_c = false;
+        Vec<Pair<u16, String>> fp_params;
     };
     auto fn_rank = [&](LinkKind k, bool has_body, usize unit_idx) -> int {
         if (!has_body && k != LinkKind::Dispatcher) return k == LinkKind::WeakUndef ? 0 : 1;
@@ -1988,8 +2025,16 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
     Vec<Function*> all_tu_tls_finis;
 
     auto tu_key = [](usize u, const String& k) -> String {
-        if (k.find("(anonymous") != String::npos || k.find("__lambda") != String::npos || k.find("::(") != String::npos)
-            return "@tu" + std::to_string(u) + "::" + k;
+        bool local = k.find("(anonymous") != String::npos || k.find("__lambda") != String::npos
+            || k.find("::(") != String::npos;
+        if (!local)
+            for (usize p = k.find('@'); p != String::npos; p = k.find('@', p + 1))
+                if (p + 1 < k.size() && k[p + 1] >= '0' && k[p + 1] <= '9'
+                    && !(p >= 13 && k.substr(p - 13, 13) == "__anon_struct")) {
+                    local = true;
+                    break;
+                }
+        if (local) return "@tu" + std::to_string(u) + "::" + k;
         return k;
     };
 
@@ -2044,11 +2089,12 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             if (fresh) {
                 Function* nf = alloc_func_shell(fh, fh.name);
                 all_out_funcs.push_back(nf);
-                it->second = {nf, fh.meta.kind, u32(u), u32(f), fh.has_body, fh.meta.is_extern_c};
+                it->second = {nf, fh.meta.kind, u32(u), u32(f), fh.has_body, fh.meta.is_extern_c, fh.meta.fp_params};
                 if (fh.meta.is_main && fh.has_body) main_fn = nf;
             } else {
                 FuncWinner& fw = it->second;
                 fw.is_extern_c |= fh.meta.is_extern_c;
+                if (fw.fp_params.empty() && !fh.meta.fp_params.empty()) fw.fp_params = fh.meta.fp_params;
                 if (fw.kind == LinkKind::Strong && fw.has_body && fh.meta.kind == LinkKind::Strong && fh.has_body) {
                     fatal("multiple definition of '{}'", key);
                 }
@@ -2082,6 +2128,8 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         }
     }
 
+    UnorderedMap<const Function*, Vec<Pair<u16, String>>> ext_fp_params;
+    bool any_external_import = false;
     // Add winning non-internal function bodies to body_jobs.
     for (const auto& [key, fw] : fn_sym) {
         if (fw.has_body) {
@@ -2103,7 +2151,13 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             fw.fn->undefined = false;
             fw.fn->keeps_exc_flag = true;
             fw.fn->exc_entry_clear = false;
+            any_external_import = true;
+            if (!fw.fp_params.empty()) ext_fp_params[fw.fn] = fw.fp_params;
             if (fw.fn->reg_ret) out.has_external_reg_ret = true;
+        } else if (fw.kind == LinkKind::WeakUndef) {
+            fw.fn->undefined = true;
+            Block* b = fw.fn->new_block();
+            append_inst(fw.fn, b, Op::Unreachable, Ty::None);
         } else {
             fw.fn->undefined = true;
         }
@@ -2122,6 +2176,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
     // 2d. Assign global Function-Pointer IDs (`fn_id`) across all TUs.
     Vec<UnorderedMap<i64, i64>> fp_id_maps(n_units);
     UnorderedMap<const Function*, i64> fn_to_gid;
+    UnorderedMap<i64, Function*> gid_to_fn;
     UnorderedMap<String, Vec<Pair<i64, Function*>>> fp_by_sig;
     UnorderedMap<String, UnorderedSet<i64>> fp_sig_seen;
     Vec<Pair<i64, Function*>> fp_wide_arms;
@@ -2138,7 +2193,10 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 continue;
             }
             auto [it, fresh] = fn_to_gid.try_emplace(target, next_fp_id);
-            if (fresh) ++next_fp_id;
+            if (fresh) {
+                gid_to_fn[next_fp_id] = target;
+                ++next_fp_id;
+            }
             i64 gid = it->second;
             fp_id_maps[u][fe.local_id] = gid;
             if (fp_sig_seen[fe.sig_key].insert(gid).second)
@@ -2367,13 +2425,15 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
 
     // Phase 3: Materialize ONLY the winning function bodies & remap indices IN PARALLEL!
     Atomic<bool> mat_fail{false};
+    Vec<Vec<Pair<Inst*, i64>>> job_fp_consts(any_external_import ? body_jobs.size() : 0);
     u64 mat_work = 0;
     for (const BodyJob& jb : body_jobs) mat_work += units[jb.unit].funcs[jb.local].body_slice.size() * 8;
     parallel_for(iota_order(body_jobs.size()), max<u64>(mat_work, work_ns * body_jobs.size()), [&](u32 idx) {
         const BodyJob& jb = body_jobs[idx];
         RemapCtx ctx{
             &fn_maps[jb.unit], &glob_maps[jb.unit], &str_maps[jb.unit],
-            &fp_id_maps[jb.unit], &cid_maps[jb.unit], &exc_id_maps[jb.unit], &call_id_maps[jb.unit], &units[jb.unit]
+            &fp_id_maps[jb.unit], &cid_maps[jb.unit], &exc_id_maps[jb.unit], &call_id_maps[jb.unit], &units[jb.unit],
+            any_external_import ? &job_fp_consts[idx] : nullptr
         };
         if (!materialize_func_body(jb.fn, units[jb.unit].funcs[jb.local], jb.local, ctx))
             mat_fail.store(true, std::memory_order_relaxed);
@@ -2383,8 +2443,165 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         return false;
     }
 
+    // Phase 3b: Automatic native callback thunks when FTLC function pointers cross into native external_import C libs.
+    UnorderedMap<Function*, Function*> cb_getter_to_entry;
+    if (any_external_import) {
+        Function* bridge_enter_fn = nullptr;
+        if (auto it = fn_sym.find("__ftl_glibc_bridge_enter"); it != fn_sym.end() && it->second.has_body)
+            bridge_enter_fn = it->second.fn;
+        UnorderedMap<Function*, Function*> cb_target_to_getter;
+        UnorderedMap<String, Function*> cb_sig_to_conv;
+        u32 cb_seq = 0;
+
+        auto get_cb_getter = [&](Function* target) -> Function* {
+            if (!target) return nullptr;
+            if (auto it = cb_target_to_getter.find(target); it != cb_target_to_getter.end()) return it->second;
+            if (target->undefined || (!target->external_import && target->blocks.empty())
+                || target->sret_size != 0 || !target->arg_pieces.empty() || !target->ret_pieces.empty())
+                return cb_target_to_getter[target] = nullptr;
+            u32 id = cb_seq++;
+            Function* entry = arena().make<Function>();
+            entry->name = "__ftl_ext_cb." + std::to_string(id);
+            entry->ret_ty = target->ret_ty;
+            entry->params = target->params;
+            entry->attrs = FnAttr::NoInline;
+            entry->c_linkage = true;
+            Block* eb = entry->new_block();
+            Vec<Inst*> args;
+            args.reserve(target->params.size());
+            for (usize pi = 0; pi < target->params.size(); ++pi)
+                args.push_back(append_inst(entry, eb, Op::Arg, target->params[pi], {}, i64(pi)));
+            if (bridge_enter_fn && !target->external_import) {
+                Inst* ent = entry->new_inst(Op::Call, Ty::None);
+                ent->callee = bridge_enter_fn;
+                eb->append(ent);
+            }
+            Inst* call = entry->new_inst(Op::Call, target->ret_ty);
+            call->callee = target;
+            for (Inst* a : args) call->ops.push_back(a);
+            eb->append(call);
+            if (target->ret_ty == Ty::None) append_inst(entry, eb, Op::Ret, Ty::None);
+            else append_inst(entry, eb, Op::Ret, Ty::None, {call});
+
+            Function* getter = arena().make<Function>();
+            getter->name = "__ftl_ext_cb_addr." + std::to_string(id);
+            getter->ret_ty = Ty::I64;
+            getter->undefined = false;
+            all_out_funcs.push_back(entry);
+            cb_getter_to_entry[getter] = entry;
+            return cb_target_to_getter[target] = getter;
+        };
+
+        auto get_cb_conv = [&](const String& sk) -> Function* {
+            if (auto it = cb_sig_to_conv.find(sk); it != cb_sig_to_conv.end()) return it->second;
+            Function* conv = arena().make<Function>();
+            conv->name = "__ftl_ext_cb_conv$" + sk;
+            conv->ret_ty = Ty::I64;
+            conv->params.push_back(Ty::I64);
+            conv->attrs = FnAttr::NoInline;
+            Block* eb = conv->new_block();
+            Inst* id_arg = append_inst(conv, eb, Op::Arg, Ty::I64, {}, 0);
+            Block* def_blk = conv->new_block();
+            append_inst(conv, def_blk, Op::Ret, Ty::None, {id_arg});
+
+            Vec<Pair<i64, Function*>> arms;
+            if (auto it = fp_by_sig.find(sk); it != fp_by_sig.end()) {
+                for (auto [gid, tf] : it->second)
+                    if (Function* g = get_cb_getter(tf)) arms.push_back({gid, g});
+            }
+            if (arms.empty()) {
+                append_inst(conv, eb, Op::Br, Ty::None);
+                link_edge(eb, def_blk);
+            } else {
+                std::ranges::sort(arms, {}, &Pair<i64, Function*>::first);
+                SwitchTable st{0, u32(arms.size()), false, ~0u};
+                conv->switches.push_back(st);
+                link_edge(eb, def_blk);
+                for (usize ai = 0; ai < arms.size(); ++ai) {
+                    Block* cb = conv->new_block();
+                    Inst* gc = conv->new_inst(Op::Call, Ty::I64);
+                    gc->callee = arms[ai].second;
+                    cb->append(gc);
+                    append_inst(conv, cb, Op::Ret, Ty::None, {gc});
+                    link_edge(eb, cb);
+                    conv->switch_cases.push_back({u64(arms[ai].first), u64(arms[ai].first), u32(ai + 1)});
+                }
+                finalize_switch(conv, eb, id_arg, 0);
+            }
+            all_out_funcs.push_back(conv);
+            return cb_sig_to_conv[sk] = conv;
+        };
+
+        for (usize idx = 0; idx < body_jobs.size(); ++idx) {
+            Function* f = body_jobs[idx].fn;
+            bool has_ext = false;
+            for (const Block* b : f->blocks)
+                for (const Inst* i : b->insts)
+                    if (i->op == Op::Call && i->callee && i->callee->external_import) { has_ext = true; break; }
+            if (!has_ext) continue;
+
+            UnorderedMap<const Inst*, i64> local_fp;
+            for (auto [inst, gid] : job_fp_consts[idx]) local_fp[inst] = gid;
+
+            for (Block* b : f->blocks) {
+                for (usize k = 0; k < b->insts.size(); ++k) {
+                    Inst* i = b->insts[k];
+                    if (i->op != Op::Call || !i->callee || !i->callee->external_import) continue;
+                    SmallVec<u16, 4> handled;
+                    if (auto epit = ext_fp_params.find(i->callee); epit != ext_fp_params.end()) {
+                        for (const auto& [pidx, sk] : epit->second) {
+                            if (pidx >= i->ops.size()) continue;
+                            handled.push_back(pidx);
+                            Inst* arg = i->ops[pidx];
+                            if (auto fit = local_fp.find(arg); fit != local_fp.end()) {
+                                if (auto git = gid_to_fn.find(fit->second); git != gid_to_fn.end()) {
+                                    if (Function* getter = get_cb_getter(git->second)) {
+                                        Inst* w = f->new_inst(Op::Call, Ty::I64);
+                                        w->callee = getter;
+                                        b->insert_at(k++, w);
+                                        i->ops[pidx] = w;
+                                    }
+                                }
+                            } else if (arg && !(arg->op == Op::Const && arg->imm == 0)) {
+                                Function* conv = get_cb_conv(sk);
+                                Inst* w = f->new_inst(Op::Call, Ty::I64);
+                                w->callee = conv;
+                                w->ops.push_back(arg);
+                                b->insert_at(k++, w);
+                                i->ops[pidx] = w;
+                            }
+                        }
+                    }
+                    // Also wrap constant FuncId arguments passed to variadic external_import C APIs (e.g. curl_easy_setopt).
+                    for (usize ai = 0; ai < i->ops.size(); ++ai) {
+                        if (contains(handled, u16(ai))) continue;
+                        auto fit = local_fp.find(i->ops[ai]);
+                        if (fit == local_fp.end()) continue;
+                        auto git = gid_to_fn.find(fit->second);
+                        if (git == gid_to_fn.end()) continue;
+                        if (Function* getter = get_cb_getter(git->second)) {
+                            Inst* w = f->new_inst(Op::Call, Ty::I64);
+                            w->callee = getter;
+                            b->insert_at(k++, w);
+                            i->ops[ai] = w;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Phase 4: Synthesize cross-TU merged dispatchers & master global_init / tls_fini!
     std::ranges::sort(fp_wide_arms, {}, &Pair<i64, Function*>::first);
+    UnorderedMap<StringView, Vec<VArm>> voverrides_by_key;
+    UnorderedMap<StringView, Vec<u32>> poly_by_base;
+    for (u32 mi = 0; mi < u32(merged_poly.size()); ++mi) {
+        const MergedPolyClass& mpc = merged_poly[mi];
+        if (!mpc.has_objects) continue;
+        for (const auto& [vk, va] : mpc.voverrides) voverrides_by_key[vk].push_back(va);
+        poly_by_base[mpc.type_key].push_back(mi);
+        for (const auto& [bk, _] : mpc.bases) poly_by_base[bk].push_back(mi);
+    }
     for (const auto& [dkey, dr] : disp_map) {
         switch (dr.kind) {
             case DispKind::FpPtr: {
@@ -2418,11 +2635,8 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             }
             case DispKind::Virtual: {
                 Vec<VArm> arms;
-                for (const MergedPolyClass& mpc : merged_poly) {
-                    if (!mpc.has_objects) continue;
-                    if (auto it = mpc.voverrides.find(dr.disp_key); it != mpc.voverrides.end())
-                        arms.push_back(it->second);
-                }
+                if (auto it = voverrides_by_key.find(dr.disp_key); it != voverrides_by_key.end())
+                    arms = it->second;
                 Function* def_fn = nullptr;
                 if (!dr.is_pure && dr.default_unit < n_units && dr.default_local >= 0
                     && usize(dr.default_local) < fn_maps[dr.default_unit].size())
@@ -2434,8 +2648,10 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 const String& from_key = dr.disp_key;
                 const String& tgt_key = dr.aux_key;
                 Vec<DynCastArm> arms;
-                for (const MergedPolyClass& mpc : merged_poly) {
-                    if (!mpc.has_objects) continue;
+                auto bit = poly_by_base.find(from_key);
+                if (bit != poly_by_base.end())
+                for (u32 mi : bit->second) {
+                    const MergedPolyClass& mpc = merged_poly[mi];
                     u32 of = 0, ot = 0;
                     u32 from_cid_off = mpc.cid_offset;
                     bool has_from = (mpc.type_key == from_key);
@@ -2487,32 +2703,33 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 const String& base_key = dr.disp_key;
                 u32 def_sz = dr.cid_offset;
                 Vec<Pair<i32, u32>> arms;
-                for (const MergedPolyClass& mpc : merged_poly) {
-                    if (!mpc.has_objects || mpc.type_key == base_key || mpc.size == def_sz) continue;
-                    if (mpc.bases.contains(base_key)) arms.push_back({mpc.cid, mpc.size});
-                }
+                if (auto bit = poly_by_base.find(base_key); bit != poly_by_base.end())
+                    for (u32 mi : bit->second) {
+                        const MergedPolyClass& mpc = merged_poly[mi];
+                        if (mpc.type_key != base_key && mpc.size != def_sz) arms.push_back({mpc.cid, mpc.size});
+                    }
                 synth_dynsize_dispatcher(dr.fn, arms, def_sz);
                 break;
             }
             case DispKind::DynDel: {
                 const String& base_key = dr.disp_key;
                 Vec<Pair<i32, Function*>> arms;
-                for (const MergedPolyClass& mpc : merged_poly) {
-                    if (!mpc.has_objects || !mpc.ddel_fn) continue;
-                    if (mpc.type_key == base_key || mpc.bases.contains(base_key))
-                        arms.push_back({mpc.cid, mpc.ddel_fn});
-                }
+                if (auto bit = poly_by_base.find(base_key); bit != poly_by_base.end())
+                    for (u32 mi : bit->second) {
+                        const MergedPolyClass& mpc = merged_poly[mi];
+                        if (mpc.ddel_fn) arms.push_back({mpc.cid, mpc.ddel_fn});
+                    }
                 synth_del_dispatcher(dr.fn, arms);
                 break;
             }
             case DispKind::MemDel: {
                 const String& base_key = dr.disp_key;
                 Vec<Pair<i32, Function*>> arms;
-                for (const MergedPolyClass& mpc : merged_poly) {
-                    if (!mpc.has_objects || !mpc.mdel_fn || mpc.type_key == base_key || mpc.ddel_fn) continue;
-                    if (mpc.bases.contains(base_key))
-                        arms.push_back({mpc.cid, mpc.mdel_fn});
-                }
+                if (auto bit = poly_by_base.find(base_key); bit != poly_by_base.end())
+                    for (u32 mi : bit->second) {
+                        const MergedPolyClass& mpc = merged_poly[mi];
+                        if (mpc.mdel_fn && mpc.type_key != base_key && !mpc.ddel_fn) arms.push_back({mpc.cid, mpc.mdel_fn});
+                    }
                 synth_del_dispatcher(dr.fn, arms);
                 break;
             }
@@ -2614,14 +2831,27 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
     }
 
     Vec<Pair<Function*, Function*>> undef_calls;
+    Vec<Pair<i32, Function*>> undef_globals;
+    Vec<u8> visited_glob(out.globals.size(), 0);
+    Vec<Pair<i32, Function*>> glob_queue;
+    auto mark_glob_ref = [&](i32 gi, Function* user) {
+        if (gi < 0 || usize(gi) >= out.globals.size()) return;
+        if (!undef_global_sym[usize(gi)].empty()) undef_globals.push_back({gi, user});
+        if (!visited_glob[usize(gi)]) {
+            visited_glob[usize(gi)] = 1;
+            glob_queue.push_back({gi, user});
+        }
+    };
     while (!queue.empty()) {
         Function* f = take_back(queue);
-        if (f->undefined || f->blocks.empty()) continue;
+        if (f->blocks.empty()) continue;
         out.funcs.push_back(f);
         for (Function* t : f->fnptr_table) enqueue(t);
         for (const Block* b : f->blocks) {
             for (const Inst* i : b->insts) {
-                if (i->op == Op::StrAddr && i->imm >= 0 && usize(i->imm) < out.string_used.size())
+                if (i->op == Op::GlobalAddr && i->imm >= 0 && usize(i->imm) < out.globals.size()) {
+                    mark_glob_ref(i32(i->imm), f);
+                } else if (i->op == Op::StrAddr && i->imm >= 0 && usize(i->imm) < out.string_used.size())
                     out.string_used[usize(i->imm)] = true;
                 else if (i->op == Op::Syscall
                          && (asm_imm_kind(i->imm) == AsmOp::Blob || asm_imm_kind(i->imm) == AsmOp::NakedBlob)) {
@@ -2630,6 +2860,15 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 }
                 if (i->op == Op::Call && i->callee) {
                     if (i->callee->external_import) continue;
+                    if (auto cbit = cb_getter_to_entry.find(i->callee); cbit != cb_getter_to_entry.end()) {
+                        if (visited.insert(i->callee).second) out.callbacks.push_back({i->callee, cbit->second});
+                        enqueue(cbit->second);
+                        continue;
+                    }
+                    if (i->callee->undefined && !i->callee->blocks.empty()) {
+                        enqueue(i->callee);
+                        continue;
+                    }
                     if (i->callee->undefined || i->callee->blocks.empty()) {
                         i->callee->undefined = true;
                         undef_calls.push_back({i->callee, f});
@@ -2640,6 +2879,11 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             }
         }
     }
+    while (!glob_queue.empty()) {
+        auto [gi, user] = take_back(glob_queue);
+        for (const Global::Reloc& r : out.globals[usize(gi)].relocs)
+            if (r.global_index >= 0) mark_glob_ref(r.global_index, user);
+    }
 
     if (opts.undef_calls_out) {
         *opts.undef_calls_out = std::move(undef_calls);
@@ -2649,8 +2893,16 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             if (!reported.insert(g).second) continue;
             error(SrcLoc{}, "undefined reference to '{}' (called from '{}')", g->name, user ? user->name : String("<root>"));
         }
-        diag_finish();
     }
+    if (!undef_globals.empty() && !opts.assembly) {
+        UnorderedSet<i32> reported_g;
+        for (auto [gi, user] : undef_globals) {
+            if (!reported_g.insert(gi).second) continue;
+            error(SrcLoc{}, "undefined reference to global '{}' (referenced from '{}')",
+                  undef_global_sym[usize(gi)], user ? user->name : String("<root>"));
+        }
+    }
+    if (diag_errors()) diag_finish();
 
     return true;
 }

@@ -670,7 +670,8 @@ template <class X> struct __ftl_gcc_hnode<X, false> {
     return r;                                                                                                          \
   }                                                                                                                    \
   iterator insert(const_iterator, node_type&& nh) { return insert(static_cast<node_type&&>(nh)).position; }            \
-  template <class P> X(initializer_list<P> il) {                                                                       \
+  template <class P> requires(!is_same_v<remove_cvref_t<P>, X> && requires(const P& p) { p.first; p.second; })          \
+  X(initializer_list<P> il) {                                                                                          \
     for (const P& kv : il) this->__put_copy(pair<K, V>(kv.first, kv.second));                                          \
   }                                                                                                                    \
   pair<iterator, bool> insert(const pair<K, V>& kv) { return this->__put_copy(kv); }                                   \
@@ -796,7 +797,8 @@ template <class X> struct __ftl_gcc_hnode<X, false> {
   typedef typename B::node_type node_type;                                                                             \
   iterator insert(node_type&& nh) { return this->__reinsert(nh).position; }                                            \
   iterator insert(const_iterator h, node_type&& nh) { return this->__reinsert(nh, h.p, true).position; }               \
-  template <class P> X(initializer_list<P> il) {                                                                       \
+  template <class P> requires(!is_same_v<remove_cvref_t<P>, X> && requires(const P& p) { p.first; p.second; })          \
+  X(initializer_list<P> il) {                                                                                          \
     for (const P& kv : il) this->__put_copy(pair<K, V>(kv.first, kv.second));                                          \
   }                                                                                                                    \
   iterator insert(const pair<K, V>& kv) { return this->__put_copy(kv).first; }                                         \

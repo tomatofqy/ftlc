@@ -287,16 +287,17 @@ Program Parser::run() {
     if constexpr (target_has_host_names || target_os_linux)
         if (!prog_.main && global_init_ && !global_init_->body->list().empty() && !parse_setup.ir_unit_mode)
             prog_.roots.push_back(global_init_);
-    std::erase(prog_.globals, nullptr);
     prog_.vec_layout = hook(HookId::vec_layout);
     prog_.str_layout = hook(HookId::str_layout);
     prog_.vec_grow[0] = hook(HookId::rt_vec_reserve);
     prog_.vec_grow[1] = hook(HookId::rt_vec_grow);
+    if (prog_.ir_link) build_ir_link_data();
+    table_slot_.clear();
+    std::erase(prog_.globals, nullptr);
     if (view_on_) prog_.view = build_view();
     prog_.fn_ids = first_func_id + i64(func_by_id_.size()) - 1;
     prog_.first_fn_id = first_func_id;
     prog_.fn_by_id = func_by_id_;
-    if (prog_.ir_link) build_ir_link_data();
     return std::move(prog_);
 }
 
@@ -354,6 +355,14 @@ void Parser::build_ir_link_data() {
                 use(f);
                 any_new = true;
             }
+        for (Func* f : prog_.funcs)
+            if (f && f->is_virtual && f->cls && !f->in_class && !f->tmpl_inst && !f->runtime && !f->is_static
+                && !f->is_pure && (!f->cls->sd->tmpl || f->cls->sd->has_objects)
+                && (f->body || f->lazy) && visited_vimpls.insert(f).second) {
+                use(f);
+                d.explicit_exports.push_back(f);
+                any_new = true;
+            }
         drain_lazy();
         usize cur_concrete = 0;
         for (Type* c : poly_classes_)
@@ -367,16 +376,6 @@ void Parser::build_ir_link_data() {
         return;
     }
     if (!prog_.host_names.empty() || !prog_.callbacks.empty()) { d.fallback_reason = "host-callbacks"; return; }
-    for (Type* c : poly_classes_)
-        if (c->sd->has_objects && c->sd->poly_repeat) {
-            d.fallback_reason = "multi-sub-class-ids";
-            return;
-        }
-    for (const SubId& s : sub_ids_)
-        if (s.cls && s.cls->sd && s.cls->sd->has_objects) {
-            d.fallback_reason = "multi-sub-class-ids";
-            return;
-        }
 
     auto is_backend_rt_sym = [](StringView n) -> bool {
         return n == "main" || n == "_start" || n == "__stack_chk_fail"
@@ -400,21 +399,45 @@ void Parser::build_ir_link_data() {
         } else if (f->ns && n.find("::") == StringView::npos) {
             s = ns_qual_name(f->ns, 0);
         }
-        s += Types::signature(f);
+        s += interner().name(f->name);
+        s += '(';
+        for (usize i = f->hidden; i < f->ty->params.size(); ++i) {
+            if (i > f->hidden) s += ", ";
+            Type* pt = f->ty->params[i];
+            if (pt->kind == TypeKind::Ref && pt->copy_in) pt = Types::unqual(pt->base);
+            else pt = Types::unqual(pt);
+            u8 cv = f->param_cv.size() == f->ty->params.size() ? f->param_cv[i] : 0;
+            if (!pt->pcv
+                && ((pt->kind == TypeKind::Ptr && (cv & Var::pointee_const))
+                    || (pt->kind == TypeKind::Ref && (cv & Var::obj_const))))
+                s += "K:";
+            type_key_to(pt, s);
+        }
+        if (f->ty->variadic) s += f->ty->params.size() > f->hidden ? ", ..." : "...";
+        s += ')';
         if (f->const_method) s += " const";
         if (f->vol_method) s += " volatile";
         if (f->ref_qual == 1) s += " &";
         else if (f->ref_qual == 2) s += " &&";
         if (auto it = inst_key_cache_.find(f); it != inst_key_cache_.end()) s += "<" + it->second + ">";
-        if ((f->tmpl_inst || f->runtime) && f->ty && f->ty->base) s += " -> " + Types::str(f->ty->base);
+        if ((f->tmpl_inst || f->runtime) && f->ty && f->ty->base) {
+            s += " -> ";
+            type_key_to(f->ty->base, s);
+        }
         return s;
     };
 
     auto sym_is_tu_local = [](StringView s) -> bool {
-        return s.find("__lambda") != StringView::npos
+        if (s.find("__lambda") != StringView::npos
             || s.find("(anonymous") != StringView::npos
             || s.find("::(") != StringView::npos
-            || s.starts_with("__thunk<");
+            || s.starts_with("__thunk<"))
+            return true;
+        for (usize p = s.find('@'); p != StringView::npos; p = s.find('@', p + 1))
+            if (p + 1 < s.size() && s[p + 1] >= '0' && s[p + 1] <= '9'
+                && !(p >= 13 && s.substr(p - 13, 13) == "__anon_struct"))
+                return true;
+        return false;
     };
 
     UnorderedSet<const Func*> helper_set;
@@ -575,10 +598,15 @@ void Parser::build_ir_link_data() {
         }
         if (f->runtime && !f->user_def) {
             fi.link_sym = fn_link_sym(f);
+            if (f->body && sym_is_tu_local(fi.link_sym)) {
+                fi.link_sym = "";
+                fi.kind = 4; // Internal (std:: template instantiated with TU-local lambda/anon/local type)
+                continue;
+            }
             fi.kind = f->body ? 3 : 5; // Runtime or ExternDecl
             continue;
         }
-        if (fn_is_internal(f)) {
+        if (fn_is_internal(f) && !(!f->body && (f->attrs & FnAttr::Weak))) {
             fi.link_sym = "";
             fi.kind = 4; // Internal
             continue;
@@ -593,11 +621,20 @@ void Parser::build_ir_link_data() {
         if (!f->body) {
             fi.kind = (f->attrs & FnAttr::Weak) ? 6 : 5; // WeakUndef / ExternDecl
             fi.is_weak_undef = (f->attrs & FnAttr::Weak) != 0;
+            if (f->ty) {
+                u16 base_off = (f->ty->base && f->ty->base->is_aggregate()) ? 1 : 0;
+                for (usize pi = 0; pi < f->ty->params.size(); ++pi) {
+                    Type* pt = Types::unqual(f->ty->params[pi]);
+                    if (pt && pt->kind == TypeKind::Ptr && pt->base && pt->base->kind == TypeKind::Func && !pt->mem_of)
+                        fi.fp_params.push_back({u16(base_off + pi), sig_key(pt->base)});
+                }
+            }
         } else if (f->attrs & FnAttr::Weak) {
             fi.kind = 1; // Weak
-        } else if (f->declared_inline || f->in_class || f->tmpl_inst || f->inst_of || f->inline_out_of_class
-                   || f->inline_friend || f->defaulted || f->implicit || f->constexpr_kind >= 2
-                   || helper_set.contains(f)) {
+        } else if ((!cxx() && f->c_ext_unit()) ? false
+                   : (f->declared_inline || f->in_class || f->tmpl_inst || f->inst_of || f->inline_out_of_class
+                      || f->inline_friend || f->defaulted || f->implicit || f->constexpr_kind >= 2
+                      || helper_set.contains(f))) {
             fi.kind = 2; // Comdat
         } else {
             fi.kind = 0; // Strong
@@ -721,36 +758,81 @@ void Parser::build_ir_link_data() {
         }
 
         // Emit virtual override entries & custom delete helpers for every concrete polymorphic class!
+        Vec<Program::IRLinkData::PolyClass> sub_pcs;
+        if (pc.has_objects && c->sd->poly_repeat) {
+            for (const SubId& sub : sub_ids_) {
+                if (sub.cls->sd != c->sd) continue;
+                Program::IRLinkData::PolyClass spc;
+                spc.local_cid = sub.id;
+                spc.type_key = pc.type_key + "@sub" + std::to_string(sub.word);
+                spc.size = pc.size;
+                spc.align = pc.align;
+                spc.cid_offset = sub.word;
+                spc.has_objects = true;
+                spc.type_info_sym = pc.type_info_sym;
+                spc.vbase_regions = pc.vbase_regions;
+                spc.bases.push_back({pc.type_key, 0, c->sd->cid_offset, true, false});
+                for (const auto& pb : pc.bases)
+                    if (!pb.is_ambiguous) spc.bases.push_back(pb);
+                Vec<Pair<Type*, u32>> subs = poly_subobjects(c);
+                for (auto& [st_b, xo] : subs) {
+                    if (xo + st_b->sd->cid_offset != sub.word) continue;
+                    String bk = type_key(st_b);
+                    bool have = any_of(spc.bases, [&](const auto& pb) { return pb.base_key == bk; });
+                    if (!have) spc.bases.push_back({bk, xo, st_b->sd->cid_offset, true, false});
+                }
+                sub_pcs.push_back(std::move(spc));
+            }
+        }
         if (pc.has_objects) {
             Vec<Type*> hier{c};
             for (Type* b : seen_bases) hier.push_back(b);
             UnorderedSet<String> emitted_vkeys;
+            auto push_vov = [&](Program::IRLinkData::PolyClass& dst_pc, const String& vkey, Func* vf, Func* impl, u32 off_f, u32 off_i) {
+                use(impl);
+                i64 covar_delta = 0;
+                bool covar_ptr = false;
+                Type* rt = vf->ty->base;
+                Type* ct = impl->ty->base;
+                if ((rt->kind == TypeKind::Ptr || rt->kind == TypeKind::Ref) && ct->kind == rt->kind
+                    && ct->base && rt->base && ct->base->is_struct() && rt->base->is_struct()
+                    && ct->base->sd != rt->base->sd) {
+                    u32 coff = 0;
+                    if (is_base_of(rt->base, ct->base, &coff)) {
+                        covar_delta = i64(coff);
+                        covar_ptr = rt->kind == TypeKind::Ptr;
+                    }
+                }
+                auto rd = calc_rebase(vf->cls, off_f, off_i);
+                dst_pc.voverrides.push_back({vkey, impl, i64(off_i) - i64(off_f), covar_delta, rd, covar_ptr});
+            };
             for (Type* b : hier) {
                 for (Func* vf : b->sd->vtable) {
                     if (!vf || !vf->cls) continue;
                     String vkey = type_key(vf->cls) + "::" + fn_link_sym(vf);
                     if (!emitted_vkeys.insert(vkey).second) continue;
+                    if (c->sd->poly_repeat) {
+                        Vec<Pair<i32, u32>> views;
+                        class_views(c, vf->cls, views);
+                        for (auto& [vid, at] : views) {
+                            u32 off_i = 0;
+                            Func* impl = subobject_overrider(c, at, vf, &off_i);
+                            if (!impl || impl->is_pure) continue;
+                            if (vid == c->sd->class_id) {
+                                push_vov(pc, vkey, vf, impl, at, off_i);
+                            } else {
+                                for (auto& spc : sub_pcs)
+                                    if (spc.local_cid == vid) push_vov(spc, vkey, vf, impl, at, off_i);
+                            }
+                        }
+                        continue;
+                    }
                     Func* impl = final_overrider(c, vf);
                     if (!impl || impl->is_pure) continue;
-                    use(impl);
                     u32 off_f = 0, off_i = 0;
                     if (c->sd != vf->cls->sd) is_base_of(vf->cls, c, &off_f);
                     if (c->sd != impl->cls->sd) is_base_of(impl->cls, c, &off_i);
-                    i64 covar_delta = 0;
-                    bool covar_ptr = false;
-                    Type* rt = vf->ty->base;
-                    Type* ct = impl->ty->base;
-                    if ((rt->kind == TypeKind::Ptr || rt->kind == TypeKind::Ref) && ct->kind == rt->kind
-                        && ct->base && rt->base && ct->base->is_struct() && rt->base->is_struct()
-                        && ct->base->sd != rt->base->sd) {
-                        u32 coff = 0;
-                        if (is_base_of(rt->base, ct->base, &coff)) {
-                            covar_delta = i64(coff);
-                            covar_ptr = rt->kind == TypeKind::Ptr;
-                        }
-                    }
-                    auto rd = calc_rebase(vf->cls, off_f, off_i);
-                    pc.voverrides.push_back({vkey, impl, i64(off_i) - i64(off_f), covar_delta, rd, covar_ptr});
+                    push_vov(pc, vkey, vf, impl, off_f, off_i);
                 }
             }
 
@@ -786,8 +868,13 @@ void Parser::build_ir_link_data() {
                     pc.mdel_fn = mh;
                 }
             }
+            for (auto& spc : sub_pcs) {
+                spc.ddel_fn = pc.ddel_fn;
+                spc.mdel_fn = pc.mdel_fn;
+            }
         }
         d.poly_classes.push_back(std::move(pc));
+        for (auto& spc : sub_pcs) d.poly_classes.push_back(std::move(spc));
     }
     drain_lazy();
 
@@ -884,13 +971,41 @@ void Parser::build_ir_link_data() {
         }
     }
 
+    // Classify any globals materialized during steps 5-6 (lazy virtual overrides, exc dtors, callables).
+    for (const Var* g : prog_.globals) {
+        if (!g) continue;
+        if (auto git = d.global_info.find(g); git != d.global_info.end() && git->second.kind != 4
+            && sym_is_tu_local(git->second.link_sym)) {
+            git->second.link_sym = "";
+            git->second.kind = 4;
+        }
+        if (!d.global_info.contains(g)) {
+            StringView gn = interner().name(g->name);
+            if (gn == "__ftl_exc_active" || gn == "__ftl_exc_obj" || gn == "__ftl_exc_type"
+                || gn == "__ftl_exc_hobj" || gn == "__ftl_exc_htype" || gn == "__ftl_exc_parked"
+                || gn == "__ftl_vb_sub"
+                || gn == "errno" || gn == "stdin" || gn == "stdout" || gn == "stderr"
+                || gn.starts_with("__ftl_typeid<") || gn.starts_with("__start_") || gn.starts_with("__stop_")) {
+                note_global_link(g, String(gn), (gn.starts_with("__start_") || gn.starts_with("__stop_")) ? 5 : 2);
+            } else {
+                note_global_link(g, "", 4); // Internal
+            }
+        }
+        if (auto sit = sec_of.find(g); sit != sec_of.end()) d.global_info[g].section_name = sit->second;
+    }
+
     // Classify any functions materialized during steps 5-6 (lazy virtual overrides, exc dtors, callables).
     for (Func* f : prog_.funcs) {
         if (disp_set.contains(f) || d.func_info.contains(f)) continue;
         auto& fi = d.func_info[f];
         if (f->runtime && !f->user_def) {
             fi.link_sym = fn_link_sym(f);
-            fi.kind = f->body ? 3 : 5;
+            if (f->body && sym_is_tu_local(fi.link_sym)) {
+                fi.link_sym = "";
+                fi.kind = 4;
+            } else {
+                fi.kind = f->body ? 3 : 5;
+            }
         } else if (fn_is_internal(f)) {
             fi.link_sym = "";
             fi.kind = 4;
@@ -906,9 +1021,10 @@ void Parser::build_ir_link_data() {
                 fi.is_weak_undef = (f->attrs & FnAttr::Weak) != 0;
             } else if (f->attrs & FnAttr::Weak) {
                 fi.kind = 1;
-            } else if (f->declared_inline || f->in_class || f->tmpl_inst || f->inst_of || f->inline_out_of_class
-                       || f->inline_friend || f->defaulted || f->implicit || f->constexpr_kind >= 2
-                       || helper_set.contains(f)) {
+            } else if ((!cxx() && f->c_ext_unit()) ? false
+                       : (f->declared_inline || f->in_class || f->tmpl_inst || f->inst_of || f->inline_out_of_class
+                          || f->inline_friend || f->defaulted || f->implicit || f->constexpr_kind >= 2
+                          || helper_set.contains(f))) {
                 fi.kind = 2;
             } else {
                 fi.kind = 0;
@@ -1079,7 +1195,7 @@ static void host_name_attr(const LexResult& lx, usize i, StringView a, u32* host
 static u16 fn_attr_bit(StringView n) {
     n = attr_plain_name(n);
     if (n == "noinline") return FnAttr::NoInline;
-    if (n == "weak") return FnAttr::Weak;
+    if (n == "weak" || n == "weakref") return FnAttr::Weak;
     if (n == "cold") return FnAttr::Cold;
     if (n == "hot") return FnAttr::Hot;
     if (n == "pure") return FnAttr::Pure;
@@ -2367,7 +2483,7 @@ void Parser::end_translation_unit() {
                         lazy_queue_.push_back(m), tried.insert(m);
                     else if (td && !m->lazy && !m->queued && any_of(td->members, [&](const TemplateDef* d) {
                                  return d->name == m->method
-                                     && (d->pos >= tu_start_ || (i >= poly_unit_start_ && constructed(c)));
+                                     && constructed(c) && (d->pos >= tu_start_ || i >= poly_unit_start_);
                              }))
                         lazy_queue_.push_back(m), unit_end_made_.insert(m), tried.insert(m);
                 }

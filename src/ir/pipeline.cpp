@@ -984,6 +984,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
             u8 lower = f.lowered_scan;
             bool changed = !f.switches.empty();
             if (changed) lower_switches(f);
+            if (f.constant_p && resolve_constant_p(f)) changed = true;
             folded[k] = fold_constant_conditions(f, changed);
             if (changed || !(lower & scan_taken)) {
                 lower = scan_calls(f, scan.callees[k], scan.vector_insts[k]);

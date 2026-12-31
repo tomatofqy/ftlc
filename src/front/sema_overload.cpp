@@ -1043,7 +1043,7 @@ bool Parser::simple_elem_mismatch(Expr* x, Type* t) {
         return !converts(x, t);
     if (t->is_ptr() && x->ty->is_arith() && !x->ty->nullp) return !null_ptr_const(x);
     if (x->ty->is_class() || x->ty->is_string())
-        return (t->is_ptr() || t->is_arith() || (t->is_class() && x->ty->is_class()))
+        return (t->is_ptr() || t->is_arith() || t->is_string() || (t->is_class() && x->ty->is_class()))
             && !conv_seq(nullptr, t, x, false).viable();
     if (t->is_class() && x->ty->is_scalar())
         return !conv_seq(nullptr, t, x, false).viable();
@@ -1789,6 +1789,8 @@ classify:
         bool ai = is_i128(at), pi = is_i128(pt);
         if (ai && !pi && !pt->is_enum && (pt->is_arith() || pt->kind == TypeKind::Bool)) return by_value ? as_temp(seq(ConvSeq::Standard, ConvSeq::Conversion)) : bad;
         if (!ai && pi && (at->is_arith() || at->kind == TypeKind::Bool || at->is_enum) && !scoped_enum(at)) return by_value ? as_temp(seq(ConvSeq::Standard, ConvSeq::Conversion)) : bad;
+        if (!ai && pi && at->is_class() && !is_sf(at) && !is_cplx(at))
+            return by_value && !std_only && has_conversions(at) ? seq(ConvSeq::User, ConvSeq::Exact, ConvFn) : bad;
         if (ai && pi && at->sd != pt->sd) return by_value ? as_temp(seq(ConvSeq::Standard, ConvSeq::Conversion)) : bad;
         bool ac = is_cplx(at), pc = is_cplx(pt);
         if (ac && !pc && (pt->is_arith() || is_sf(pt) || pt->kind == TypeKind::Bool)) return by_value ? as_temp(seq(ConvSeq::Standard, ConvSeq::Conversion)) : bad;
@@ -1843,7 +1845,7 @@ classify:
                     && !conv_seq(nullptr, et, x, false).viable())
                     return bad;
                 if (x->kind == ExprKind::InitList || x->kind == ExprKind::Desig) continue;
-                if (et->is_class() || et->is_vector() ? !conv_seq(nullptr, et, x, false).viable() : simple_elem_mismatch(x, et)) return bad;
+                if (et->is_class() || et->is_vector() || et->is_string() ? !conv_seq(nullptr, et, x, false).viable() : simple_elem_mismatch(x, et)) return bad;
                 user |= unref(x->ty)->is_class() && conv_seq(nullptr, et, x, false).kind == ConvSeq::User;
             }
         if (user) return seq(ConvSeq::User, ConvSeq::Exact);
@@ -1972,6 +1974,7 @@ class_ref:
                 one.push_back(a);
                 bound.clear();
                 if (!deduce(td, one, bound)) continue;
+                if (td->constraints() && !softly([&] { return check_constraints(td, bound); }, true)) continue;
                 if (!fixed && fixed_param(td, 0) && !fixed_takes()) continue;
                 if (Type* p0 = td->pattern && td->pattern->kind == TypeKind::Func && !td->pattern->params.empty()
                         ? unref(td->pattern->params[0]) : nullptr;
@@ -2038,7 +2041,9 @@ class_ref:
                     return seq(ConvSeq::Standard, ConvSeq::Exact);
                 bool range = xs.size() == 2 && xs[0]->kind != ExprKind::InitList && xs[0]->kind != ExprKind::Desig
                     && xs[1]->kind != ExprKind::InitList && xs[1]->kind != ExprKind::Desig
-                    && (xs[0]->ty->is_ptr() || (xs[0]->ty->is_class() && declares_operator(xs[0]->ty, "operator*")))
+                    && (xs[0]->ty->is_ptr()
+                        || (xs[0]->ty->is_class() && declares_operator(xs[0]->ty, "operator*")
+                            && declares_operator(xs[0]->ty, "operator++")))
                     && same_type(Types::unqual(xs[0]->ty), Types::unqual(xs[1]->ty));
                 range |= xs.size() == 2 && simple_elem_mismatch(xs[0], b->base) && xs[0]->kind != ExprKind::InitList
                     && xs[0]->ty->is_integer() && !simple_elem_mismatch(xs[1], b->base);
@@ -2485,7 +2490,7 @@ bool Parser::narrow_by_class(const Vec<Func*>& cands, const Vec<Expr*>& args, Ve
         Type* p = f->ty->params.size() > at && !(i ? f->is_static && f->cls : has_this(f)) ? f->ty->params[at] : nullptr;
         Type* c = p && !p->mem_of && !p->nullp ? unref(p) : nullptr;
         if (c && !f->runtime && (c->is_enum || to_class(c))) return Types::unqual(c);
-        const MethodIndex* bits = c && c->is_class() ? conversion_bits(c->sd) : nullptr;
+        const MethodIndex* bits = c && c->is_class() && !c->sd->lazy && c->sd->complete ? conversion_bits(c->sd) : nullptr;
         return bits && bits->closed && !is_rt_scalar(c) && !is_function_wrapper(c) ? c : any;
     };
     auto takes = [&](Func* f, usize i) {
@@ -2687,7 +2692,7 @@ scan:
         viables.clear(), best = dropped = nullptr, list = &cands;
         goto scan;
     }
-    if (list == &cands && narrowed && !std::ranges::equal(viables, *narrowed, {}, &IcsCand::f)) [[unlikely]]
+    if (list == &cands && narrowed && verify_memos() && !std::ranges::equal(viables, *narrowed, {}, &IcsCand::f)) [[unlikely]]
         fatal(loc, "internal: narrow_by_class");
     if (!viables.empty()) {
         usize w = 0;
@@ -4194,13 +4199,15 @@ bool Parser::using_overloads(const Entry* e, Func* head, Vec<Expr*>& args, Vec<F
     };
     usize before = cands.size();
     Vec<TemplateDef*> tmpls;
-    for (const Entry& o : table_[n])
+    for (const Entry& o : table_[n]) {
+        if (o.rt && !user_in(o) && !in_runtime() && !using_std_ && !global_lib_usings_.contains(n)) continue;
         if (o.kind == EntryKind::Func && o.ns == e->ns && o.depth == e->depth && o.p != e->p) {
             for (Func* f = static_cast<Func*>(o.p); f; f = f->next_overload)
                 if (!known(f)) cands.push_back(f);
         } else if (o.kind == EntryKind::Template && o.ns == e->ns && o.depth == e->depth) {
             tmpls.push_back(static_cast<TemplateDef*>(o.p));
         }
+    }
     for (TemplateDef* td : tmpls) add_template_cands(td, args, nullptr, cands);
     return cands.size() > before;
 }
@@ -5399,7 +5406,7 @@ Func* Parser::best_conversion(Expr* e, Type* to, bool direct, bool* ambiguous, b
     *ambiguous = false;
     if (!cxx() || !e->ty->is_class()) return nullptr;
     Type* target = unref(to);
-    bool to_cls = target->is_class();
+    bool to_cls = target->is_class() && !is_i128(target) && !is_sf(target);
     bool rv = false;
     ref_qual_viable({}, e, &rv);
     bool oc = obj_const(e), ov = obj_vol(e);
@@ -5474,7 +5481,7 @@ Func* Parser::best_conversion(Expr* e, Type* to, bool direct, bool* ambiguous, b
                     second.rank = ConvSeq::Conversion, second.derived_to_base = true, second.from = r, second.to = target;
                 lv = lval && lvalue_rref;
             } else {
-                if (r->is_class() && !is_sf(r)) continue;
+                if (r->is_class() && !is_sf(r) && !is_i128(r)) continue;
                 lv = ref && same_type(Types::unqual(r), Types::unqual(target)) && lval && to->rref;
                 if (lv && !lvalue_rref) continue;
                 probe.ty = r;

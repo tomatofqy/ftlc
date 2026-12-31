@@ -1381,7 +1381,7 @@ template <class T> class reference_wrapper {
   T* __p;
   static void __fun(T&) noexcept;
   static void __fun(T&&) requires(!is_function_v<T>) = delete;
-  template <class U> requires(!is_same_v<remove_cvref_t<U>, reference_wrapper> && requires { __fun(declval<U>()); })
+  template <class U> requires(!is_same_v<remove_cvref_t<U>, reference_wrapper> && is_convertible_v<U, T&> && requires { __fun(declval<U>()); })
   reference_wrapper(U&& r) noexcept(noexcept(__fun(declval<U>()))) {
     T& x = static_cast<U&&>(r);
     __p = std::addressof(x);

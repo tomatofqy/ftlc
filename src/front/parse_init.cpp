@@ -631,13 +631,28 @@ Expr* Parser::check_init(Type* ty, Expr* init, InitKind k) {
     return cast(init, ty);
 }
 
-static void copy_image(Var* g, u32 off, const Var* src, usize size, u32 from = 0) {
+static void copy_image(Var* g, u32 off, const Var* src, usize size, Program::IRLinkData* ir, u32 from = 0) {
     if (size) std::memcpy(g->data().data() + off, src->data().data() + from, size);
     for (Var::Reloc r : src->crelocs())
         if (r.offset >= from && r.offset < from + size) {
             r.offset += off - from;
             g->relocs().push_back(r);
         }
+    if (ir && !ir->var_id_relocs.empty()) {
+        if (auto it = ir->var_id_relocs.find(src); it != ir->var_id_relocs.end()) {
+            Vec<Program::IRLinkData::GlobIdReloc> copied;
+            for (auto r : it->second)
+                if (r.offset >= from && r.offset + r.width <= from + size) {
+                    r.g = g;
+                    r.offset += off - from;
+                    copied.push_back(r);
+                }
+            for (const auto& r : copied) {
+                if (g->global) ir->global_id_relocs.push_back(r);
+                ir->var_id_relocs[g].push_back(r);
+            }
+        }
+    }
 }
 
 void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
@@ -694,7 +709,7 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
         for (; !cxx() && s->kind == ExprKind::Member && !s->bit_width; s = s->a) from += u32(s->ival);
         if (s->kind == ExprKind::Var && s->var != g && s->var->global && s->var->const_agg
             && s->var->cdata().size() >= from + ty->size && same_type(e->ty, ty)) {
-            copy_image(g, off, s->var, ty->size, from);
+            copy_image(g, off, s->var, ty->size, prog_.ir_link.get(), from);
             return;
         }
     }
@@ -713,7 +728,7 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
     Var* cl = e->kind == ExprKind::Var && !cxx() ? e->var : nullptr;
     if (cl && cl->global && cl->has_init && same_type(Types::unqual(cl->ty), Types::unqual(ty))
         && interner().name(cl->name).starts_with("__ftl_clit")) {
-        copy_image(g, off, cl, ty->size);
+        copy_image(g, off, cl, ty->size, prog_.ir_link.get());
         return;
     }
     fatal(e->loc, "global initializer is not a compile-time constant");
@@ -724,14 +739,10 @@ bool Parser::write_scalar(Var* g, Type* ty, Expr* e, u32 off) {
     if (prog_.ir_link && !ty->is_float()) {
         const Expr* base_e = e;
         while (base_e->kind == ExprKind::Cast) base_e = base_e->a;
-        if (base_e->kind == ExprKind::Int) {
-            if (auto it = prog_.ir_link->expr_relocs.find(base_e); it != prog_.ir_link->expr_relocs.end()) {
-                prog_.ir_link->global_id_relocs.push_back(
-                    {g, off, u8(ty->size), it->second.first, it->second.second}
-                );
-                std::memcpy(at, &base_e->ival, ty->size);
-                return true;
-            }
+        if (base_e->kind == ExprKind::Int && base_e->id_reloc) {
+            add_global_id_reloc(g, off, u8(ty->size), u8(base_e->id_reloc - 1), base_e->ival);
+            std::memcpy(at, &base_e->ival, ty->size);
+            return true;
         }
     }
     if (e->kind == ExprKind::Int && !ty->is_float()) return std::memcpy(at, &e->ival, ty->size), true;
@@ -762,6 +773,9 @@ bool Parser::write_scalar(Var* g, Type* ty, Expr* e, u32 off) {
             } else {
                 i64 v = wrap_int(c.i, ty);
                 std::memcpy(at, &v, ty->size);
+                if (prog_.ir_link && ty->kind == TypeKind::Ptr && ty->base && ty->base->kind == TypeKind::Func
+                    && v >= first_func_id)
+                    add_global_id_reloc(g, off, u8(ty->size), 0, v);
             }
             return true;
     }

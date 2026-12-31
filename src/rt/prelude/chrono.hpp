@@ -1081,7 +1081,7 @@ template <class T> ostream& __ftl_cal_out(ostream& os, const T& v) {
   return os << string_view(b, __ftl_cal_put(b, v));
 }
 namespace chrono {
-template <class Tr, class T> basic_ostream<char, Tr>& operator<<(basic_ostream<char, Tr>& os, const T& v) requires requires(char* b) { __ftl_cal_put(b, v); } {
+template <class C, class Tr, class T> basic_ostream<C, Tr>& operator<<(basic_ostream<C, Tr>& os, const T& v) requires (is_same_v<C, char> && requires(char* b) { __ftl_cal_put(b, v); }) {
   return __ftl_cal_out(os, v);
 }
 template <class D> struct __ftl_with_seconds;

@@ -44,6 +44,7 @@ struct FuncLinkMeta {
     String link_sym;
     String disp_key;
     String aux_key;
+    Vec<Pair<u16, String>> fp_params;
     u32 cid_offset = 0;
     i32 default_fn = -1;
     u32 init_prio = 65536;

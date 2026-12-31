@@ -331,6 +331,7 @@ Expr* Parser::immediate_construct(Type* cls, Expr* obj, Expr* c, const Vec<Expr*
         return c;
     }
     Var* g = constant_object(cls, std::move(img), std::move(relocs), loc);
+    commit_const_id_relocs(g);
     return cast(bin(ExprKind::Assign, cls, obj, var_ref(g, loc)), void_type);
 }
 
@@ -379,6 +380,7 @@ Expr* Parser::immediate_call(Expr* e) {
                && t->sd->vbases.empty() && !e->args().empty()) {
         if (Vec<Var::Reloc> relocs; const_eval_data(e, t, img, &relocs)) {
             Var* g = constant_object(t, std::move(img), std::move(relocs), e->loc);
+            commit_const_id_relocs(g);
             Expr* res = un(ExprKind::Deref, t, e->args()[0]);
             return cast(bin(ExprKind::Assign, t, res, var_ref(g, e->loc)), void_type);
         }

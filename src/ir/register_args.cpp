@@ -154,11 +154,18 @@ void pass_in_registers(Module& m) {
         Vec<Pieces> pieces;
         Vec<u8> align;
     };
+    UnorderedSet<const Function*> indirect_targets;
+    for (const Function* g : m.funcs)
+        for (const Function* t : g->fnptr_table)
+            if (t) indirect_targets.insert(t);
+    for (const auto& cb : m.callbacks)
+        if (cb.second) indirect_targets.insert(cb.second);
     Vec<Plan> plans(m.funcs.size());
     bool any = false;
     for (usize fi = 0; fi < m.funcs.size(); ++fi) {
         Function& f = *m.funcs[fi];
-        if (f.arg_pieces.empty() || f.blocks.empty() || f.dispatch_arg >= 0 || f.external_export || f.external_import) continue;
+        if (f.arg_pieces.empty() || f.blocks.empty() || f.dispatch_arg >= 0 || f.external_export || f.external_import
+            || indirect_targets.contains(&f)) continue;
         Plan& pl = plans[fi];
         pl.pieces.resize(f.params.size());
         pl.align.resize(f.params.size(), 8);
@@ -376,8 +383,33 @@ void return_in_registers(Module& m, bool calls_listed) {
     bool any = m.has_external_reg_ret;
     for (Function* f : m.funcs) {
         if ((f->attrs & (FnAttr::Pure | FnAttr::Const)) && !f->external_export) f->reg_ret = false;
-        any |= f->reg_ret;
     }
+    // Every fnptr_table dispatcher and all of its jump-table targets must agree on reg_ret ABI.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (Function* d : m.funcs) {
+            if (d->fnptr_table.empty()) continue;
+            bool ok = d->reg_ret;
+            if (ok) {
+                for (Function* t : d->fnptr_table) {
+                    if (!t) continue;
+                    if (!t->reg_ret || t->ret_pieces.size() != d->ret_pieces.size()) { ok = false; break; }
+                    for (usize i = 0; i < t->ret_pieces.size(); ++i)
+                        if (t->ret_pieces[i].offset != d->ret_pieces[i].offset
+                            || t->ret_pieces[i].mem != d->ret_pieces[i].mem
+                            || t->ret_pieces[i].sign != d->ret_pieces[i].sign) { ok = false; break; }
+                    if (!ok) break;
+                }
+            }
+            if (!ok) {
+                if (d->reg_ret) d->reg_ret = false, changed = true;
+                for (Function* t : d->fnptr_table)
+                    if (t && t->reg_ret) t->reg_ret = false, changed = true;
+            }
+        }
+    }
+    for (Function* f : m.funcs) any |= f->reg_ret;
     if (!any) return;
     for_each_function(m, m.funcs, [&](Function& f) {
         Ty wty[4];

@@ -2187,11 +2187,11 @@ Stmt* Parser::local_decl() {
                 fn_->locals.push_back(self_decl_);
                 declare(name, EntryKind::Var, self_decl_, 0, dloc);
             } else if (cxx() && !ds.is_auto && name && fn_
-                       && (ty->is_struct() || ty->kind == TypeKind::Ref || ty->kind == TypeKind::Array)) {
+                       && (ty->is_struct() || ty->is_owning() || ty->kind == TypeKind::Ref || ty->kind == TypeKind::Array)) {
                 usize k = pos_;
                 for (int dp = 0; toks_[k].kind != Tok::Eof; ++k) {
                     Tok tk = toks_[k].kind;
-                    if (tk == Tok::LParen && toks_[k + 1].kind == Tok::LBrace) {
+                    if (tk == Tok::LParen && toks_[k + 1].kind == Tok::LBrace && closer(k + 1) + 1 == closer(k)) {
                         k = closer(k);
                         continue;
                     }
@@ -2858,11 +2858,14 @@ void Parser::finish_local(const LocalDeclarator& ld) {
             }
             if (ds.is_constexpr && checked && checked->kind != ExprKind::InitList
                 && (ty->is_ptr() || (ty->is_float() && ty->size > 8 && x87_ld()))
-                && const_eval_into(v, bin(ExprKind::Assign, ty, var_ref(v, dloc), checked), v->data()))
+                && const_eval_into(v, bin(ExprKind::Assign, ty, var_ref(v, dloc), checked), v->data())) {
                 image = constexpr_image_of_[v] = constant_object(ty, v->data(), v->relocs(), dloc);
+                commit_const_id_relocs(image);
+            }
             if (ds.is_constexpr && checked && ty->is_aggregate()) {
                 if (const_eval_data(checked, ty, v->data())) {
                     v->const_agg = true;
+                    commit_const_id_relocs(v);
                     auto numbers = [](auto& self, const Type* t) -> bool {
                         if (t->kind == TypeKind::Array) return self(self, t->base);
                         if (t->is_class() && t->sd && !t->sd->polymorphic) {
@@ -2872,7 +2875,10 @@ void Parser::finish_local(const LocalDeclarator& ld) {
                         }
                         return t->is_arith() && !t->mem_of;
                     };
-                    if (numbers(numbers, ty)) image = constexpr_image_of_[v] = constant_object(ty, v->data(), {}, dloc);
+                    if (numbers(numbers, ty)) {
+                        image = constexpr_image_of_[v] = constant_object(ty, v->data(), {}, dloc);
+                        commit_const_id_relocs(image);
+                    }
                 } else {
                     constexpr_failed(name, dloc);
                 }
@@ -3496,9 +3502,10 @@ Stmt* Parser::finish_return(Expr* e, const ReturnSyntax& syntax) {
     if (e && e->kind != ExprKind::InitList && (is_sf(rt) || is_sf(e->ty)) && !same_sf(rt, e->ty)) {
         if (is_number(is_sf(rt) ? e->ty : rt)) e = cast_full(e, rt);
     }
-    if (e && cxx() && e->kind != ExprKind::InitList && is_i128(rt) != is_i128(e->ty)) {
+    if (e && cxx() && e->kind != ExprKind::InitList && (is_i128(rt) || is_i128(e->ty))
+        && !same_type(Types::unqual(rt), Types::unqual(e->ty))) {
         Type* o = is_i128(rt) ? e->ty : rt;
-        if (o->is_arith() || o->kind == TypeKind::Bool || o->is_enum) e = cast_full(e, rt);
+        if (o->is_arith() || o->kind == TypeKind::Bool || o->is_enum || is_i128(o)) e = cast_full(e, rt);
     }
     if (e) {
         if (ret_slot_) {

@@ -144,7 +144,7 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
                 std::memcpy(g->data().data(), &id, 8);
                 g->has_init = true;
                 prog_.weak_addrs.push_back({f, g});
-                if (prog_.ir_link) prog_.ir_link->global_id_relocs.push_back({g, 0, 8, 0, id});
+                add_global_id_reloc(g, 0, 8, 0, id);
             }
             return cast(var_ref(g, loc), ptr(vt));
         }
@@ -560,6 +560,11 @@ Expr* Parser::member_pointer_at(SrcLoc loc) {
         u8 cv = u8((fd->is_const ? Type::cv_const : 0) | (fd->is_volatile ? Type::cv_volatile : 0));
         Type* mty = cv && cxx() ? Types::qual(fd->ty, cv) : fd->ty;
         return int_lit(off + 1, member_ptr_type(cls, mty), loc);
+    }
+    if (m == S_operator_call && is_function_wrapper(cls) && unevaluated() && !move_only_wrappers_.contains(cls->sd)) {
+        pos_ += 2 + w;
+        Type* sig = cls->base;
+        return int_lit(0, member_ptr_type(cls, func(sig->base, sig->params, sig->variadic), true), loc);
     }
     if (m == S_operator_call && cls->sd && cls->sd->is_closure) {
         auto g = generic_lambdas_.find(cls->sd);
