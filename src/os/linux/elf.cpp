@@ -174,6 +174,7 @@ struct SymbolData {
     Vec<i32> work;
     for (auto& r : img.relocs) {
         if (r.kind != RelocKind::Abs32 && r.kind != RelocKind::Rel32 && r.kind != RelocKind::TpOff32
+            && r.kind != RelocKind::GotTpOff32 && r.kind != RelocKind::GotPcRel32
             && r.kind != RelocKind::A64MovAbs32 && r.kind != RelocKind::ImageOff32
             && r.kind != RelocKind::A64MovTpOff32 && r.kind != RelocKind::A64AdrPage21
             && r.kind != RelocKind::A64TpSub12)
@@ -232,8 +233,22 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     const u64 image_base = img.pie ? 0 : fixed_image_base;
     const StartFixups need = start_fixups(img, m);
     [[maybe_unused]] const u16 headers = u16(4 + 3 * glibc_bridge + img.pie + need.relocates() + 2 * need.relro);
+    Vec<IR::Function*> imp_funcs;
+    if (glibc_bridge) {
+        UnorderedSet<IR::Function*> seen_imp;
+        for (const Reloc& r : img.relocs) {
+            if ((r.kind == RelocKind::CallRel32 || r.kind == RelocKind::A64Call26) && r.func
+                && r.func->external_import && r.func->text_pos < 0 && seen_imp.insert(r.func).second)
+                imp_funcs.push_back(r.func);
+        }
+    }
     usize text_off = text_start(img);
-    usize text_end = text_off + img.code_size;
+    usize stubs_off = imp_funcs.empty() ? img.code_size : ((img.code_size + 15) & ~usize(15));
+    usize stubs_pad = stubs_off - img.code_size;
+    usize stubs_bytes = imp_funcs.size() * 8;
+    for (usize k = 0; k < imp_funcs.size(); ++k) imp_funcs[k]->text_pos = i64(stubs_off + k * 8);
+    usize total_code_size = stubs_off + stubs_bytes;
+    usize text_end = text_off + total_code_size;
     const u64 segment_align = img.pie ? need.image_align() : page;
     auto next_segment = [&](u64 prev_end, usize off) {
         return ((prev_end + segment_align - 1) & ~(segment_align - 1)) + (target_os_windows ? 0 : off & (segment_align - 1));
@@ -327,8 +342,13 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     std::memcpy(data.data() + (tcb_addr - data_addr), &tcb_addr, 8);
     u64 tls_image = data_addr + data.size() - (tls_size - tls_init);
     data.resize(data.size() + tls_init, 0);
+    Vec<usize> imp_globs;
+    if (glibc_bridge) {
+        for (usize i = 0; i < m.globals.size(); ++i)
+            if (glob_live[i] && m.globals[i].external_import) imp_globs.push_back(i);
+    }
     GlibcBridge bridge;
-    if (glibc_bridge) bridge.reserve(data, data_addr);
+    if (glibc_bridge) bridge.reserve(data, data_addr, m, imp_funcs, imp_globs);
     const bool syms = img.debug || img.symbols || debug_env().syms != nullptr;
     Relative relative;
     u64 relr_addr = 0, rela_addr = 0, dynamic_addr = 0;
@@ -377,7 +397,19 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             std::memcpy(image_at(glob_addr[i]), info, 40);
             break;
         }
-    if (glibc_bridge) bridge.fill(data, data_addr, m, glob_addr, glob_live);
+    if (glibc_bridge) bridge.fill(data, data_addr, m, glob_addr, glob_live, imp_funcs);
+    Vec<u8> stubs(stubs_bytes, 0xCC);
+    if constexpr (arch_info.arch == Arch::X64) {
+        for (usize k = 0; k < imp_funcs.size(); ++k) {
+            u64 stub_addr = image_base + text_off + stubs_off + k * 8;
+            i64 disp = i64(bridge.got_slot_addr(k) - (stub_addr + 6));
+            if (disp != i32(disp)) fatal("GOT too far from PLT stub");
+            stubs[k * 8 + 0] = 0xFF;
+            stubs[k * 8 + 1] = 0x25;
+            i32 d32 = i32(disp);
+            std::memcpy(&stubs[k * 8 + 2], &d32, 4);
+        }
+    }
     if (need.relocates()) {
         auto put = [&, to = image_at(relr_addr)](auto... v) mutable { ((std::memcpy(to, &v, 8), to += 8), ...); };
         for (u64 v : relative.relr) put(v);
@@ -506,6 +538,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                           "link with -no-pie");
                 patch_i32(r.at, i64(image_base + text_off + u64(r.addend)), "text");
                 break;
+            case RelocKind::GotTpOff32:
+            case RelocKind::GotPcRel32:
+                fatal("internal: GOT relocation in standalone executable");
             case RelocKind::TpOff32:
             case RelocKind::Rel32:
             case RelocKind::Abs32: {
@@ -568,13 +603,478 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     const u8 pad[16] = {};
     auto bytes = [](const void* p, usize n) { return StringView(static_cast<const char*>(p), n); };
     write_output_file(path,
-                      {bytes(out.data(), out.size()), bytes(img.code, img.code_size), bytes(pad, ro_off - text_end),
+                      {bytes(out.data(), out.size()), bytes(img.code, img.code_size), bytes(pad, stubs_pad),
+                       bytes(stubs.data(), stubs.size()), bytes(pad, ro_off - text_end),
                        bytes(ro.data(), ro.size()), bytes(pad, relro_off - ro_off - ro.size()),
                        bytes(relro.data(), relro.size()), bytes(pad, data_off - relro_off - relro.size()),
                        bytes(data.data(), data.size()), bytes(tail.data(), tail.size())},
                       true);
 #endif
 }
+
+#if defined(FTL_OS_LINUX)
+void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
+    Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);
+    mark_live(img, m, glob_live, str_live);
+    // Keep exported globals, glibc bridge dlsym slot, and tls_info live.
+    Vec<i32> extra_work;
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        const Global& g = m.globals[i];
+        if (!glob_live[i]
+            && (g.external_export || g.name == "__ftl_glibc_bridge_dlsym" || tls_info(g))) {
+            glob_live[i] = 1;
+            extra_work.push_back(i32(i));
+        }
+    }
+    while (!extra_work.empty()) {
+        i32 gi = take_back(extra_work);
+        for (const auto& r : m.globals[usize(gi)].relocs) {
+            if (r.global_index >= 0 && !glob_live[usize(r.global_index)]) {
+                glob_live[usize(r.global_index)] = 1;
+                extra_work.push_back(r.global_index);
+            } else if (r.string_index >= 0) {
+                str_live[usize(r.string_index)] = 1;
+            }
+        }
+    }
+
+    // Section indices (1-based).
+    enum : u16 {
+        ShText = 1,
+        ShRelaText = 2,
+        ShRodata = 3,
+        ShRelro = 4,
+        ShRelaRelro = 5,
+        ShData = 6,
+        ShRelaData = 7,
+        ShBss = 8,
+        ShTdata = 9,
+        ShRelaTdata = 10,
+        ShTbss = 11,
+        ShInitArray = 12,
+        ShRelaInitArray = 13,
+        ShFiniArray = 14,
+        ShRelaFiniArray = 15,
+        ShGnuStack = 16,
+        ShSymtab = 17,
+        ShStrtab = 18,
+        ShShstrtab = 19,
+        ShCount = 20,
+    };
+
+    Vec<u8> text(img.code, img.code + img.code_size);
+    Vec<u8> ro, relro, data, tdata;
+    u64 bss_size = 0, tbss_size = 0;
+    u64 ro_align = 16, relro_align = 16, data_align = 16, bss_align = 64, tls_align = 64;
+
+    Vec<u64> str_off(m.strings.size(), 0);
+    UnorderedMap<StringView, u64> pooled;
+    for (usize i = 0; i < m.strings.size(); ++i) {
+        if (!str_live[i]) continue;
+        auto [it, fresh] = pooled.emplace(StringView(m.strings[i]), ro.size());
+        str_off[i] = it->second;
+        if (!fresh) continue;
+        ro.insert(ro.end(), m.strings[i].begin(), m.strings[i].end());
+        ro.push_back(0);
+    }
+
+    Vec<u16> glob_sec(m.globals.size(), 0);
+    Vec<u64> glob_off(m.globals.size(), 0);
+    enum : u8 { PData, PRo, PRelro };
+    Vec<u8> ro_glob(m.globals.size(), PData);
+    for (usize i = 0; i < m.globals.size(); ++i)
+        if (m.globals[i].readonly && !m.globals[i].zero && !m.globals[i].tls && !m.globals[i].external_import)
+            ro_glob[i] = m.globals[i].relocs.empty() ? PRo : PRelro;
+    for (i32 g : m.const_pool) ro_glob[usize(g)] = PRo;
+
+    auto align_buf = [](Vec<u8>& buf, u64 al) {
+        while (buf.size() % al) buf.push_back(0);
+    };
+
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        const Global& g = m.globals[i];
+        if (!glob_live[i] || i32(i) == img.tcb || g.external_import) continue;
+        u64 al = max<u64>(g.align, 1);
+        if (g.tls) {
+            tls_align = max(tls_align, al);
+            if (g.zero) {
+                tbss_size = (tbss_size + al - 1) & ~(al - 1);
+                glob_sec[i] = ShTbss;
+                glob_off[i] = tbss_size;
+                tbss_size += g.size;
+            } else {
+                align_buf(tdata, al);
+                glob_sec[i] = ShTdata;
+                glob_off[i] = tdata.size();
+                tdata.insert(tdata.end(), g.data.begin(), g.data.end());
+            }
+        } else if (g.zero && g.name != "__ftl_glibc_bridge_dlsym") {
+            bss_align = max(bss_align, al);
+            bss_size = (bss_size + al - 1) & ~(al - 1);
+            glob_sec[i] = ShBss;
+            glob_off[i] = bss_size;
+            bss_size += g.size;
+        } else if (ro_glob[i] == PRo) {
+            ro_align = max(ro_align, al);
+            align_buf(ro, al);
+            glob_sec[i] = ShRodata;
+            glob_off[i] = ro.size();
+            ro.insert(ro.end(), g.data.begin(), g.data.end());
+        } else if (ro_glob[i] == PRelro) {
+            relro_align = max(relro_align, al);
+            align_buf(relro, al);
+            glob_sec[i] = ShRelro;
+            glob_off[i] = relro.size();
+            relro.insert(relro.end(), g.data.begin(), g.data.end());
+        } else {
+            data_align = max(data_align, al);
+            align_buf(data, al);
+            glob_sec[i] = ShData;
+            glob_off[i] = data.size();
+            if (g.zero) data.resize(data.size() + g.size, 0);
+            else data.insert(data.end(), g.data.begin(), g.data.end());
+        }
+    }
+
+    // Fill __ftl_tls_info with FTLC's TLS block size & alignment.
+    u64 tls_total = ((tdata.size() + tbss_size + tls_align - 1) & ~(tls_align - 1));
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        if (glob_live[i] && !m.globals[i].zero && tls_info(m.globals[i]) && glob_sec[i] == ShData) {
+            u64 info[5] = {0, tls_total, 0, tls_align, tdata.size()};
+            std::memcpy(data.data() + glob_off[i], info, 40);
+            break;
+        }
+    }
+
+    // Build symbol table: all STB_LOCAL first, then STB_GLOBAL.
+    struct ElfSym {
+        u32 name = 0;
+        u8 info = 0;
+        u8 other = 0;
+        u16 shndx = 0;
+        u64 value = 0;
+        u64 size = 0;
+    };
+    Vec<ElfSym> syms;
+    String strtab(1, '\0');
+    auto add_str = [&](StringView s) -> u32 {
+        if (s.empty()) return 0;
+        u32 off = u32(strtab.size());
+        strtab.append(s.data(), s.size());
+        strtab.push_back('\0');
+        return off;
+    };
+    syms.push_back({}); // 0: STN_UNDEF
+
+    // Local section symbols for relocations.
+    auto add_sec_sym = [&](u16 shndx) -> u32 {
+        u32 idx = u32(syms.size());
+        syms.push_back({0, u8(0x03 /* STB_LOCAL | STT_SECTION */), 0, shndx, 0, 0});
+        return idx;
+    };
+    const u32 sym_text = add_sec_sym(ShText);
+    const u32 sym_ro = add_sec_sym(ShRodata);
+    const u32 sym_relro = add_sec_sym(ShRelro);
+    const u32 sym_data = add_sec_sym(ShData);
+    const u32 sym_bss = add_sec_sym(ShBss);
+    const u32 sym_tdata = add_sec_sym(ShTdata);
+    const u32 sym_tbss = add_sec_sym(ShTbss);
+    auto sec_sym = [&](u16 sh) -> u32 {
+        switch (sh) {
+            case ShText: return sym_text;
+            case ShRodata: return sym_ro;
+            case ShRelro: return sym_relro;
+            case ShData: return sym_data;
+            case ShBss: return sym_bss;
+            case ShTdata: return sym_tdata;
+            case ShTbss: return sym_tbss;
+            default: return 0;
+        }
+    };
+
+    // Local STT_TLS symbols (required for R_X86_64_GOTTPOFF / R_X86_64_TPOFF32).
+    Vec<u32> tls_sym(m.globals.size(), 0);
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        const Global& g = m.globals[i];
+        if (!glob_live[i] || !g.tls || g.external_import) continue;
+        tls_sym[i] = u32(syms.size());
+        String nm = ".ftl_tls." + std::to_string(i);
+        syms.push_back({add_str(nm), u8(0x06 /* STB_LOCAL | STT_TLS */), 0, glob_sec[i], glob_off[i], g.size});
+    }
+
+    // Local function symbols for internal functions (useful for debugging/stack traces).
+    Vec<Pair<usize, Function*>> fs;
+    for (Function* f : m.funcs)
+        if (f->text_pos >= 0) fs.push_back({usize(f->text_pos), f});
+    stable_sort(fs, [](auto& a, auto& b) { return a.first < b.first; });
+    for (usize k = 0; k < fs.size(); ++k) {
+        const Function* f = fs[k].second;
+        if (f->external_export) continue;
+        u64 sz = (k + 1 < fs.size() ? fs[k + 1].first : img.code_size) - fs[k].first;
+        String nm;
+        append_shown_name(nm, f->name);
+        syms.push_back({add_str(nm), u8(0x02 /* STB_LOCAL | STT_FUNC */), 0, ShText, u64(f->text_pos), sz});
+    }
+
+    const u32 first_global = u32(syms.size());
+    UnorderedMap<String, u32> global_sym;
+
+    // Exported global functions: main + external_export C functions.
+    if (img.elf_main_pos >= 0) {
+        u32 idx = u32(syms.size());
+        syms.push_back({add_str("main"), u8(0x12 /* STB_GLOBAL | STT_FUNC */), 0, ShText, u64(img.elf_main_pos), 0});
+        global_sym["main"] = idx;
+    }
+    for (usize k = 0; k < fs.size(); ++k) {
+        const Function* f = fs[k].second;
+        if (!f->external_export) continue;
+        if (global_sym.contains(f->name)) continue;
+        u64 sz = (k + 1 < fs.size() ? fs[k + 1].first : img.code_size) - fs[k].first;
+        u32 idx = u32(syms.size());
+        syms.push_back({add_str(f->name), u8(0x12 /* STB_GLOBAL | STT_FUNC */), 0, ShText, u64(f->text_pos), sz});
+        global_sym[f->name] = idx;
+    }
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        const Global& g = m.globals[i];
+        if (!glob_live[i] || !g.external_export || g.external_import || glob_sec[i] == 0) continue;
+        if (global_sym.contains(g.name)) continue;
+        u32 idx = u32(syms.size());
+        syms.push_back({add_str(g.name), u8(0x11 /* STB_GLOBAL | STT_OBJECT */), 0, glob_sec[i], glob_off[i], g.size});
+        global_sym[g.name] = idx;
+    }
+
+    auto get_undef_sym = [&](const String& name) -> u32 {
+        auto [it, fresh] = global_sym.try_emplace(name, u32(syms.size()));
+        if (fresh) syms.push_back({add_str(name), u8(0x10 /* STB_GLOBAL | STT_NOTYPE */), 0, 0 /* SHN_UNDEF */, 0, 0});
+        return it->second;
+    };
+
+    // Relocations.
+    struct ElfRela {
+        u64 offset;
+        u64 info;
+        i64 addend;
+    };
+    Vec<ElfRela> rela_text, rela_relro, rela_data, rela_tdata, rela_init, rela_fini;
+    auto push_rela = [](Vec<ElfRela>& v, u64 off, u32 sym, u32 type, i64 add) {
+        v.push_back({off, (u64{sym} << 32) | u64{type}, add});
+    };
+    constexpr u32 R_64 = 1, R_PC32 = 2, R_PLT32 = 4, R_GOTPCREL = 9, R_32S = 11, R_TLSGD = 19, R_TPOFF32 = 23;
+
+    auto patch_text_i32 = [&](u32 at, i64 v) {
+        if (v != i32(v)) fatal("text offset exceeds 32 bits in ELF object");
+        i32 d = i32(v);
+        std::memcpy(text.data() + at, &d, 4);
+    };
+
+    auto zero_text_i32 = [&](u32 at) {
+        u32 z = 0;
+        std::memcpy(text.data() + at, &z, 4);
+    };
+
+    for (const Reloc& r : img.relocs) {
+        switch (r.kind) {
+            case RelocKind::CallRel32: {
+                if (r.func->text_pos >= 0) {
+                    patch_text_i32(r.at, r.func->text_pos - i64(r.at + 4));
+                } else if (r.func->external_import) {
+                    zero_text_i32(r.at);
+                    push_rela(rela_text, r.at, get_undef_sym(r.func->name), R_PLT32, -4);
+                } else if (!r.func->undefined) {
+                    fatal("internal: call to unemitted function '{}' in ELF object", r.func->name);
+                }
+                break;
+            }
+            case RelocKind::CallRel32Off:
+                patch_text_i32(r.at, r.func->text_pos + r.addend - i64(r.at + 4));
+                break;
+            case RelocKind::FuncTable64: {
+                if (r.func->text_pos < 0) fatal("internal: table entry of unemitted function '{}'", r.func->name);
+                i64 v = r.func->text_pos - r.addend;
+                std::memcpy(text.data() + r.at, &v, 8);
+                break;
+            }
+            case RelocKind::TableRel32:
+                patch_text_i32(r.at, r.func->table_pos - i64(r.at + 4));
+                break;
+            case RelocKind::Rel32: {
+                zero_text_i32(r.at);
+                if (r.is_string) {
+                    push_rela(rela_text, r.at, sym_ro, R_PC32, i64(str_off[usize(r.index)]) + r.addend - 4);
+                } else {
+                    const Global& g = m.globals[usize(r.index)];
+                    if (g.external_import)
+                        push_rela(rela_text, r.at, get_undef_sym(g.name), R_PC32, r.addend - 4);
+                    else
+                        push_rela(rela_text, r.at, sec_sym(glob_sec[usize(r.index)]), R_PC32,
+                                  i64(glob_off[usize(r.index)]) + r.addend - 4);
+                }
+                break;
+            }
+            case RelocKind::GotPcRel32: {
+                zero_text_i32(r.at);
+                const Global& g = m.globals[usize(r.index)];
+                push_rela(rela_text, r.at, get_undef_sym(g.name), R_GOTPCREL, -4);
+                break;
+            }
+            case RelocKind::TpOff32:
+                zero_text_i32(r.at);
+                push_rela(rela_text, r.at, tls_sym[usize(r.index)], R_TPOFF32, r.addend);
+                break;
+            case RelocKind::GotTpOff32:
+                zero_text_i32(r.at);
+                zero_text_i32(r.at + 8);
+                push_rela(rela_text, r.at, tls_sym[usize(r.index)], R_TLSGD, -4);
+                push_rela(rela_text, r.at + 8, get_undef_sym("__tls_get_addr"), R_PLT32, -4);
+                break;
+            case RelocKind::Abs32: {
+                zero_text_i32(r.at);
+                if (r.is_string) {
+                    push_rela(rela_text, r.at, sym_ro, R_32S, i64(str_off[usize(r.index)]) + r.addend);
+                } else {
+                    const Global& g = m.globals[usize(r.index)];
+                    if (g.external_import)
+                        push_rela(rela_text, r.at, get_undef_sym(g.name), R_32S, r.addend);
+                    else
+                        push_rela(rela_text, r.at, sec_sym(glob_sec[usize(r.index)]), R_32S,
+                                  i64(glob_off[usize(r.index)]) + r.addend);
+                }
+                break;
+            }
+            default:
+                fatal("internal: unsupported relocation kind {} in ELF object", int(r.kind));
+        }
+    }
+
+    // Data & TLS data relocations.
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        const Global& g = m.globals[i];
+        bool is_bridge_dlsym = g.name == "__ftl_glibc_bridge_dlsym";
+        if (!glob_live[i] || (g.zero && !is_bridge_dlsym) || g.external_import || glob_sec[i] == 0) continue;
+        Vec<ElfRela>& rv = glob_sec[i] == ShRelro ? rela_relro : glob_sec[i] == ShTdata ? rela_tdata : rela_data;
+        if (is_bridge_dlsym) {
+            push_rela(rv, glob_off[i], get_undef_sym("dlsym"), R_64, 0);
+        }
+        for (const auto& r : g.relocs) {
+            if (r.global_index >= 0) {
+                const Global& tg = m.globals[usize(r.global_index)];
+                if (tg.external_import)
+                    push_rela(rv, glob_off[i] + r.offset, get_undef_sym(tg.name), R_64, r.addend);
+                else
+                    push_rela(rv, glob_off[i] + r.offset, sec_sym(glob_sec[usize(r.global_index)]), R_64,
+                              i64(glob_off[usize(r.global_index)]) + r.addend);
+            } else if (r.string_index >= 0) {
+                push_rela(rv, glob_off[i] + r.offset, sym_ro, R_64, i64(str_off[usize(r.string_index)]) + r.addend);
+            }
+        }
+    }
+
+    // .init_array -> __ftl_elf_init, .fini_array -> __ftl_elf_fini
+    Vec<u8> init_array;
+    if (img.elf_init_pos >= 0) {
+        init_array.assign(8, 0);
+        push_rela(rela_init, 0, sym_text, R_64, img.elf_init_pos);
+    }
+    Vec<u8> fini_array;
+    if (img.elf_fini_pos >= 0) {
+        fini_array.assign(8, 0);
+        push_rela(rela_fini, 0, sym_text, R_64, img.elf_fini_pos);
+    }
+
+    // Assemble ELF64 ET_REL file.
+    Vec<u8> out;
+    out.resize(64, 0);
+    auto align_out = [&](usize al) {
+        while (out.size() % al) out.push_back(0);
+    };
+    auto append_bytes = [&](const void* p, usize n, usize al) -> u64 {
+        align_out(al);
+        u64 off = out.size();
+        if (n) out.insert(out.end(), static_cast<const u8*>(p), static_cast<const u8*>(p) + n);
+        return off;
+    };
+    auto append_relas = [&](const Vec<ElfRela>& v) -> u64 {
+        return append_bytes(v.data(), v.size() * sizeof(ElfRela), 8);
+    };
+
+    u64 off_text = append_bytes(text.data(), text.size(), max<usize>(img.code_align, 16));
+    u64 off_ro = append_bytes(ro.data(), ro.size(), usize(ro_align));
+    u64 off_relro = append_bytes(relro.data(), relro.size(), usize(relro_align));
+    u64 off_data = append_bytes(data.data(), data.size(), usize(data_align));
+    u64 off_tdata = append_bytes(tdata.data(), tdata.size(), usize(tls_align));
+    u64 off_init = append_bytes(init_array.data(), init_array.size(), 8);
+    u64 off_fini = append_bytes(fini_array.data(), fini_array.size(), 8);
+    u64 off_rtext = append_relas(rela_text);
+    u64 off_rrelro = append_relas(rela_relro);
+    u64 off_rdata = append_relas(rela_data);
+    u64 off_rtdata = append_relas(rela_tdata);
+    u64 off_rinit = append_relas(rela_init);
+    u64 off_rfini = append_relas(rela_fini);
+
+    static_assert(sizeof(ElfSym) == 24);
+    u64 off_sym = append_bytes(syms.data(), syms.size() * sizeof(ElfSym), 8);
+    u64 off_str = append_bytes(strtab.data(), strtab.size(), 1);
+
+    String shstr(1, '\0');
+    auto shn = [&](const char* s) -> u32 {
+        u32 o = u32(shstr.size());
+        shstr += s;
+        shstr.push_back('\0');
+        return o;
+    };
+    u32 n_text = shn(".text"), n_rtext = shn(".rela.text"), n_ro = shn(".rodata");
+    u32 n_relro = shn(".data.rel.ro"), n_rrelro = shn(".rela.data.rel.ro");
+    u32 n_data = shn(".data"), n_rdata = shn(".rela.data"), n_bss = shn(".bss");
+    u32 n_tdata = shn(".tdata"), n_rtdata = shn(".rela.tdata"), n_tbss = shn(".tbss");
+    u32 n_init = shn(".init_array"), n_rinit = shn(".rela.init_array");
+    u32 n_fini = shn(".fini_array"), n_rfini = shn(".rela.fini_array");
+    u32 n_gnustack = shn(".note.GNU-stack");
+    u32 n_sym = shn(".symtab"), n_str = shn(".strtab"), n_shstr = shn(".shstrtab");
+    u64 off_shstr = append_bytes(shstr.data(), shstr.size(), 1);
+
+    align_out(8);
+    u64 shoff = out.size();
+    auto put_sh = [&](u32 name, u32 type, u64 flags, u64 addr, u64 off, u64 size, u32 link, u32 info, u64 align,
+                      u64 entsize) {
+        auto w = [&](auto v) {
+            const u8* b = reinterpret_cast<const u8*>(&v);
+            out.insert(out.end(), b, b + sizeof v);
+        };
+        w(name), w(type), w(flags), w(addr), w(off), w(size), w(link), w(info), w(align), w(entsize);
+    };
+    // 0: NULL
+    put_sh(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    // 1..17
+    put_sh(n_text, 1, 6 /* AX */, 0, off_text, text.size(), 0, 0, max<u64>(img.code_align, 16), 0);
+    put_sh(n_rtext, 4 /* RELA */, 0x40 /* INFO_LINK */, 0, off_rtext, rela_text.size() * 24, ShSymtab, ShText, 8, 24);
+    put_sh(n_ro, 1, 2 /* A */, 0, off_ro, ro.size(), 0, 0, ro_align, 0);
+    put_sh(n_relro, 1, 3 /* WA */, 0, off_relro, relro.size(), 0, 0, relro_align, 0);
+    put_sh(n_rrelro, 4, 0x40, 0, off_rrelro, rela_relro.size() * 24, ShSymtab, ShRelro, 8, 24);
+    put_sh(n_data, 1, 3 /* WA */, 0, off_data, data.size(), 0, 0, data_align, 0);
+    put_sh(n_rdata, 4, 0x40, 0, off_rdata, rela_data.size() * 24, ShSymtab, ShData, 8, 24);
+    put_sh(n_bss, 8 /* NOBITS */, 3 /* WA */, 0, off_data + data.size(), bss_size, 0, 0, bss_align, 0);
+    put_sh(n_tdata, 1, 0x403 /* WAT */, 0, off_tdata, tdata.size(), 0, 0, tls_align, 0);
+    put_sh(n_rtdata, 4, 0x40, 0, off_rtdata, rela_tdata.size() * 24, ShSymtab, ShTdata, 8, 24);
+    put_sh(n_tbss, 8 /* NOBITS */, 0x403 /* WAT */, 0, off_tdata + tdata.size(), tbss_size, 0, 0, tls_align, 0);
+    put_sh(n_init, 14 /* INIT_ARRAY */, 3 /* WA */, 0, off_init, init_array.size(), 0, 0, 8, 8);
+    put_sh(n_rinit, 4, 0x40, 0, off_rinit, rela_init.size() * 24, ShSymtab, ShInitArray, 8, 24);
+    put_sh(n_fini, 15 /* FINI_ARRAY */, 3 /* WA */, 0, off_fini, fini_array.size(), 0, 0, 8, 8);
+    put_sh(n_rfini, 4, 0x40, 0, off_rfini, rela_fini.size() * 24, ShSymtab, ShFiniArray, 8, 24);
+    put_sh(n_gnustack, 1, 0, 0, off_shstr, 0, 0, 0, 1, 0);
+    put_sh(n_sym, 2 /* SYMTAB */, 0, 0, off_sym, syms.size() * 24, ShStrtab, first_global, 8, 24);
+    put_sh(n_str, 3 /* STRTAB */, 0, 0, off_str, strtab.size(), 0, 0, 1, 0);
+    put_sh(n_shstr, 3 /* STRTAB */, 0, 0, off_shstr, shstr.size(), 0, 0, 1, 0);
+
+    // Fill ELF64 header.
+    const u8 ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
+    std::memcpy(out.data(), ident, 16);
+    auto hdr = [&](usize at, auto... v) { ((std::memcpy(&out[at], &v, sizeof v), at += sizeof v), ...); };
+    hdr(16, u16{1 /* ET_REL */}, u16{arch_info.elf_machine}, u32{1}, u64{0}, u64{0}, shoff, u32{0});
+    hdr(52, u16{64}, u16{0}, u16{0}, u16{64}, u16{ShCount}, u16{ShShstrtab});
+
+    write_output_file(path, {StringView(reinterpret_cast<const char*>(out.data()), out.size())}, false);
+}
+#endif
 
 String object_file(const String& payload) {
     const char shstr[] = "\0.ftlc.tu\0.shstrtab";

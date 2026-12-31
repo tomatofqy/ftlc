@@ -34,6 +34,7 @@ struct SymReloc {
     bool code = false;
     bool rel = false;
     bool image = false;
+    bool got = false;
 };
 struct CallFix {
     usize at;
@@ -122,7 +123,8 @@ struct Image {
     u64 fold_hash_ = 0;
     Function* fold_into(Function* f, const FuncCode& fc, const Vec<i32>& pooled) {
         fold_words_.resize(fold_from_);
-        if (link.debug || link.symbols || !f->fnptr_table.empty() || f->align > 16 || !fc.asm_calls.empty())
+        if (link.debug || link.symbols || !f->fnptr_table.empty() || f->align > 16 || !fc.asm_calls.empty()
+            || f->external_export)
             return nullptr;
         u64 h = 0;
         auto put = [&](u64 v) {
@@ -135,7 +137,8 @@ struct Image {
             if (r.local) r.index = f->local_const_globals[r.index];
             if (r.is_string) r.index = first_string(r.index);
             put(r.at), put(u64(r.index)), put(u64(r.addend));
-            put(u64(r.is_string) | u64(r.tls) << 1 | u64(r.pool || r.local) << 2 | u64(r.code) << 3 | u64(r.rel) << 4);
+            put(u64(r.is_string) | u64(r.tls) << 1 | u64(r.pool || r.local) << 2 | u64(r.code) << 3 | u64(r.rel) << 4
+                | u64(r.got) << 5);
         }
         for (const CallFix& c : fc.calls) {
             auto it = folded.find(c.target);
@@ -221,7 +224,9 @@ struct Image {
         if (r.image) [[unlikely]]
             return add_image(r);
         RelocKind k = r.code ? RelocKind::Abs32Code
+                    : (r.tls && r.rel) ? RelocKind::GotTpOff32
                     : r.tls  ? RelocKind::TpOff32
+                    : r.got  ? RelocKind::GotPcRel32
                     : r.rel  ? RelocKind::Rel32
                              : RelocKind::Abs32;
         link.relocs.push_back({r.at, k, r.is_string, r.index, r.addend});
@@ -348,7 +353,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     FuncGen(Function& f, const Module& m, FuncCode& out, const CodegenOptions& o)
         : FuncAlloc(f, o.optimize), mod_(m), out_(out), a_(out.a), avx_(own(f, o.isa & Avx, Avx)), avx2_(own(f, m.avx2, Avx2)),
           bmi_(own(f, o.isa & Bmi, Bmi)), bmi2_(own(f, o.isa & Bmi2, Bmi2)), lzcnt_(own(f, o.isa & Lzcnt, Lzcnt)), keep_fp_(o.frame_pointer),
-          dbg_(o.debug), pie_(o.pie), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
+          dbg_(o.debug), pie_(o.pie), elf_object_(o.elf_object), shared_lib_(o.shared_lib), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
         region_avoid_ = RegMask{1} << R11;
         spares([](auto&... c) { borrow_bundle(c...); });
     }
@@ -406,6 +411,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool bmi_, bmi2_, lzcnt_, keep_fp_;
     bool dbg_;
     bool pie_;
+    bool elf_object_;
+    bool shared_lib_;
     Vec<Reg> param_reg_;
     int ssp_level_;
     Function* ssp_fail_;
@@ -796,8 +803,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
     }
 
-    bool is_tls_addr(Inst* i) const {
+    bool is_tls_addr(const Inst* i) const {
         return i->op == Op::GlobalAddr && i->imm >= 0 && mod_.globals[i->imm].tls;
+    }
+    bool is_ext_global_addr(const Inst* i) const {
+        return elf_object_ && i->op == Op::GlobalAddr && i->imm >= 0 && mod_.globals[i->imm].external_import;
     }
     static bool is_materializable(Op op) {
 #define FTL_MATERIAL(b) (b(Op::Const) | b(Op::FConst) | b(Op::Alloca) | b(Op::GlobalAddr) | b(Op::StrAddr))
@@ -856,7 +866,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         has_ymm_ |= ymm;
         has_zmm_ |= zmm;
         has_tls_ |= s.tls;
-        has_calls_ |= calls;
+        has_calls_ |= calls || (shared_lib_ && s.tls);
         omit_fp_ = opt_ && !s.stack_args && !s.frame_addr && !keep_fp_;
         xmm15_alloc_ = !has_zmm_;
         rf_ = &x64_register_file(omit_fp_, xmm15_alloc_);
@@ -928,7 +938,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (i->op == Op::CondBr || i->op == Op::Eq || i->op == Op::Ne) cand_tests_.push_back(i);
                 else if (i->op == Op::Add) cand_adds_.push_back(i);
                 else if (i->op == Op::Store) cand_stores_.push_back({b, k});
-                if (is_materializable(i->op) && !is_tls_addr(i)
+                if (is_materializable(i->op) && !is_tls_addr(i) && !is_ext_global_addr(i)
                     && !(opt_ && i->op == Op::FConst && needs_fp_register(i))
                     && !(opt_ && i->op == Op::Const && needs_gpr_register(i))) {
                     if (!shared_base(i)) [[likely]]
@@ -1201,7 +1211,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return i->id >= shared_from_ && i->id < shared_to_ && (i->op == Op::GlobalAddr || i->op == Op::StrAddr);
     }
     bool is_anchor(const Inst* i) const { return shared_base(i) && i->mem_signed; }
-    bool plain_symbol(Inst* i) const { return i->op == Op::StrAddr || (i->op == Op::GlobalAddr && !is_tls_addr(i)); }
+    bool plain_symbol(Inst* i) const { return i->op == Op::StrAddr || (i->op == Op::GlobalAddr && !is_tls_addr(i) && !is_ext_global_addr(i)); }
     bool only_address(Inst* i, int depth = 0) const {
         for (Inst* u : uses_[i->id]) {
             bool addr = u->ops[0] == i && ((u->op == Op::Load) || (u->op == Op::Store && u->ops[1] != i)
@@ -1213,6 +1223,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     void share_symbol_bases() {
         shared_from_ = shared_to_ = f_.next_id;
+        if (elf_object_) return;
         struct Use {
             Block* at;
             Inst* add;
@@ -1616,8 +1627,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return i->op == Op::Store || i->op == Op::Call || (i->op == Op::Syscall && !plain_load(i)) || i->op == Op::MemCopy
             || (i->op == Op::VMem && !is_prefetch(i));
     }
-    [[gnu::always_inline]] static bool calls(const Inst* i) {
-        return i->op == Op::Call || (i->op == Op::Syscall && !is_inline_atomic_op(i) && asm_kind(i) != AsmOp::Rdtsc);
+    [[gnu::always_inline]] bool calls(const Inst* i) const {
+        return i->op == Op::Call || (shared_lib_ && is_tls_addr(i))
+            || (i->op == Op::Syscall && !is_inline_atomic_op(i) && asm_kind(i) != AsmOp::Rdtsc);
     }
     bool pmovx_of(const Inst* w, const Inst* x) const {
         i64 enc = w->imm;
@@ -1888,7 +1900,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (e != u) skip_[e->id] = Fold::Rmw;
     }
     void fold_tls_addresses() {
-        if (!has_tls_ || target_os_windows) return;
+        if (!has_tls_ || target_os_windows || shared_lib_) return;
         auto only_accesses = [&](auto& self, Inst* a) -> bool {
             for (Inst* u : uses_[a->id]) {
                 if (u->ops[0] != a || (u->ops.size() > 1 && u->ops[1] == a)) return false;
@@ -1992,12 +2004,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
     }
 
-    static bool fixed_reg_op(Op op) {
+    bool fixed_reg_op(Op op) const {
 #define FTL_FIXED_OPS(b)                                                                                          \
     (b(Op::Arg) | b(Op::Shl) | b(Op::Shr) | b(Op::Sar) | b(Op::Rotl) | b(Op::SDiv) | b(Op::UDiv) | b(Op::SRem)     \
      | b(Op::URem) | b(Op::MulHS) | b(Op::MulHU) | b(Op::Select) | b(Op::Call) | b(Op::Syscall) | b(Op::MemCopy) \
      | b(Op::Switch) | b(Op::VOp))
-        return op_in(op, FTL_FIXED_OPS(op_bit_lo), FTL_FIXED_OPS(op_bit_hi));
+        return op_in(op, FTL_FIXED_OPS(op_bit_lo), FTL_FIXED_OPS(op_bit_hi))
+            || (shared_lib_ && op == Op::GlobalAddr);
 #undef FTL_FIXED_OPS
     }
     static bool is_two_address(Op op) {
@@ -5433,6 +5446,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             for (Block* b : f_.blocks) {
                 for (Inst* i : b->insts)
                     if ((i->op == Op::Call && !tail_call(i)) || (i->op == Op::Syscall && !is_inline_atomic_op(i))
+                        || (shared_lib_ && is_tls_addr(i))
                         || (allocas && !skip_[i->id] && (i->op == Op::Alloca || reads_frame(i)))) {
                         frame_required_by_block_[b->id] = 1;
                         break;
@@ -5498,7 +5512,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         switch (i->op) {
             case Op::Alloca:
             case Op::StrAddr: return true;
-            case Op::GlobalAddr: return !is_tls_addr(i);
+            case Op::GlobalAddr: return !is_tls_addr(i) && !is_ext_global_addr(i);
             default: return false;
         }
     }
@@ -7202,9 +7216,32 @@ class FuncGen : public FuncAlloc<FuncGen> {
         switch (i->op) {
             case Op::StrAddr:
             case Op::GlobalAddr: {
+                if (shared_lib_ && is_tls_addr(i)) {
+                    save_before_call(i);
+                    release_tmps();
+                    leave_avx();
+                    // General-Dynamic TLS: data16 lea rdi, [rip + sym@TLSGD]; data16 data16 rex64 call __tls_get_addr@PLT
+                    a_.byte(0x66); a_.byte(0x48); a_.byte(0x8D); a_.byte(0x3D);
+                    u32 gd_at = u32(a_.here());
+                    a_.u32le(0);
+                    a_.byte(0x66); a_.byte(0x66); a_.byte(0x48); a_.byte(0xE8);
+                    a_.u32le(0);
+                    out_.abs.push_back({gd_at, i32(i->imm), 0, false, true, false, false, false, true});
+                    load_pinned_masks();
+                    finish(i, RAX);
+                    restore_after_call(i);
+                    return;
+                }
                 Reg d = dest(i, STmp);
                 if (shared_base(i)) {
                     load_base(d, i);
+                    return finish(i, d);
+                }
+                if (is_ext_global_addr(i)) {
+                    a_.rip_rel = true;
+                    a_.rm({0x8B}, d, Mem{NoReg, NoReg, 1, 0}, true);
+                    a_.rip_rel = false;
+                    out_.abs.push_back({u32(a_.last_abs_disp), i32(i->imm), 0, false, false, false, false, false, true, false, true});
                     return finish(i, d);
                 }
                 a_.rm({0x8B}, d, tcb_self, true, false, tcb_prefix);
@@ -8517,6 +8554,8 @@ void Executable::begin(IR::Module& m) {
     s_->img.optimize = opts_.optimize && !m.optimize_size;
     s_->img.link.tcb = add_tcb_global(m);
     s_->img.link.pie = opts_.pie;
+    s_->img.link.elf_object = opts_.elf_object;
+    s_->img.link.shared_lib = opts_.shared_lib;
     if (opts_.stack_protector) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
     s_->memo_calls.clear();
     if (memo_on)
@@ -9026,7 +9065,7 @@ String encode_code(const FuncCode& fc, CodeRefs& refs) {
         code_put(out, u64(i64(r.index)));
         code_put(out, u64(r.addend));
         code_put(out, u64(r.is_string) | u64(r.tls) << 1 | u64(r.pool) << 2 | u64(r.local) << 3 | u64(r.code) << 4
-                          | u64(r.rel) << 5);
+                          | u64(r.rel) << 5 | u64(r.got) << 6);
     }
     code_put(out, fc.calls.size());
     for (const CallFix& c : fc.calls) {
@@ -9061,7 +9100,8 @@ bool decode_code(StringView in, const CodeRefs& refs, FuncCode& fc) {
         u64 at, index, addend, bits;
         if (!get(at) || !get(index) || !get(addend) || !get(bits) || at + 4 > fc.a.code.size()) return false;
         SymReloc r{static_cast<u32>(at), i32(i64(index)), i64(addend),
-                   (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0, (bits & 32) != 0};
+                   (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0, (bits & 32) != 0,
+                   false, (bits & 64) != 0};
         if (!r.pool && !r.local && !r.code) {
             const Vec<i32>& list = (r.is_string ? refs.strings : refs.globals).list;
             if (r.index < 0 || usize(r.index) >= list.size()) return false;
@@ -9421,7 +9461,7 @@ bool Executable::take_copy(IR::Function& dup, const IR::Function& rep) {
 bool Executable::same_code(const IR::Function& a, const IR::Function& b) {
     const FuncCode &x = *static_cast<const FuncCode*>(a.code), &y = *static_cast<const FuncCode*>(b.code);
     auto abs = [](const SymReloc& r) {
-        return std::tuple(r.at, r.index, r.addend, r.is_string, r.tls, r.pool, r.local, r.code, r.rel, r.image);
+        return std::tuple(r.at, r.index, r.addend, r.is_string, r.tls, r.pool, r.local, r.code, r.rel, r.image, r.got);
     };
     auto call = [](const CallFix& c) { return std::tuple(c.at, c.target, c.table); };
     auto pool = [](const PoolReq& p) { return std::pair(p.kind, p.bits); };
@@ -9449,10 +9489,10 @@ void Executable::write(const char* path) {
     img.a.code.reserve(code);
     prefault(img.a.code.data() + img.a.code.size(), img.a.code.capacity() - img.a.code.size());
     img.link.relocs.reserve(relocs);
-    emit_start(img, m, opts_.stack_protector != 0);
+    if (!opts_.elf_object) emit_start(img, m, opts_.stack_protector != 0);
     img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
     img.link.symbols = opts_.symbols;
-    if (opts_.debug) {
+    if (opts_.debug && !opts_.elf_object) {
         FuncDebug d;
         d.end = u32(img.a.code.size());
         d.has_cfi = d.outermost = true;
@@ -9482,6 +9522,41 @@ void Executable::write(const char* path) {
     }
 #if defined(FTL_OS_WINDOWS)
     append_host_thunks(img, m);
+#endif
+#if defined(FTL_OS_LINUX)
+    if (opts_.elf_object) {
+        while (img.a.pos() % 16) img.a.byte(0xCC);
+        img.link.elf_init_pos = i64(img.a.pos());
+        img.a.alu_ri(Alu::Sub, RSP, 8, true);
+        if (Function* bi = find_function(m, "__ftl_glibc_bridge_init")) img.add_call(img.a.call(), bi);
+        if (!m.main && m.init_fn && m.init_fn->text_pos >= 0) img.add_call(img.a.call(), m.init_fn);
+        img.a.alu_ri(Alu::Add, RSP, 8, true);
+        img.a.ret();
+        if (Function* bf = find_function(m, "__ftl_glibc_bridge_fini")) {
+            while (img.a.pos() % 16) img.a.byte(0xCC);
+            img.link.elf_fini_pos = i64(img.a.pos());
+            img.a.alu_ri(Alu::Sub, RSP, 8, true);
+            img.add_call(img.a.call(), bf);
+            img.a.alu_ri(Alu::Add, RSP, 8, true);
+            img.a.ret();
+        }
+        if (m.main && m.main->text_pos >= 0) {
+            while (img.a.pos() % 16) img.a.byte(0xCC);
+            img.link.elf_main_pos = i64(img.a.pos());
+            img.a.push(RDI);
+            img.a.push(RSI);
+            img.a.push(RDX);
+            usize c_at = img.a.call();
+            img.a.patch32(c_at, u32(img.link.elf_init_pos - i64(c_at + 4)));
+            img.a.pop(RDX);
+            img.a.pop(RSI);
+            img.a.pop(RDI);
+            img.add_call(img.a.jmp(), m.main);
+        }
+        img.link.code = img.a.code.data(), img.link.code_size = img.a.code.size();
+        write_elf_object(path, img.link, m);
+        return;
+    }
 #endif
     if (img.link.pie) emit_relocate(img);
     img.link.code = img.a.code.data(), img.link.code_size = img.a.code.size();

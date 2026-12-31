@@ -158,7 +158,7 @@ void pass_in_registers(Module& m) {
     bool any = false;
     for (usize fi = 0; fi < m.funcs.size(); ++fi) {
         Function& f = *m.funcs[fi];
-        if (f.arg_pieces.empty() || f.blocks.empty() || f.dispatch_arg >= 0) continue;
+        if (f.arg_pieces.empty() || f.blocks.empty() || f.dispatch_arg >= 0 || f.external_export || f.external_import) continue;
         Plan& pl = plans[fi];
         pl.pieces.resize(f.params.size());
         pl.align.resize(f.params.size(), 8);
@@ -373,9 +373,9 @@ void pass_in_registers(Module& m) {
 }
 
 void return_in_registers(Module& m, bool calls_listed) {
-    bool any = false;
+    bool any = m.has_external_reg_ret;
     for (Function* f : m.funcs) {
-        if (f->attrs & (FnAttr::Pure | FnAttr::Const)) f->reg_ret = false;
+        if ((f->attrs & (FnAttr::Pure | FnAttr::Const)) && !f->external_export) f->reg_ret = false;
         any |= f->reg_ret;
     }
     if (!any) return;

@@ -58,6 +58,7 @@ struct FuncLinkMeta {
     bool fp_noproto = false;
     bool fp_can_wide = false;
     bool is_weak_undef = false;
+    bool is_extern_c = false;
 };
 
 struct GlobalLinkMeta {
@@ -202,7 +203,11 @@ struct LinkIrOptions {
     bool main_optional = false;
     bool reactor = false;
     bool assembly = false;
+    bool export_extern_c = false;
+    bool allow_unresolved_extern_c = false;
+    bool bridge_override = false;
     const Vec<String>* unit_names = nullptr;
+    const UnorderedMap<String, Pair<bool, u64>>* native_syms = nullptr; // name -> (is_func, size)
     String* fallback_out = nullptr;
     Vec<Pair<Function*, Function*>>* undef_calls_out = nullptr;
 };

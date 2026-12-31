@@ -2272,7 +2272,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                 i8 cold_memo = -1;
                 auto site_cold = [&] { return (cold_memo < 0 ? cold_memo = cold(c) : cold_memo) != 0; };
                 usize gi = id(g);
-                if (g->calls_setjmp || g->undefined) continue;
+                if (g->calls_setjmp || g->undefined || g->blocks.empty()) continue;
                 if (scc.size() == 1 ? g == f : member_pos.contains(g)) {
                     if (Facts::on && !vector_only) [[unlikely]]
                         Facts::not_inlined(*f, *g, c, "in the caller's call cycle (only small members, once)");
@@ -2956,10 +2956,13 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
     const FuncPositions& pos = known_pos ? *known_pos : own;
     Vec<Function*> work;
     for (Function* f : m.funcs) {
-        f->reachable = f == m.main || f->name == "__ftl_exit"
+        f->reachable = f == m.main || f == m.init_fn || f->name == "__ftl_exit"
             || (!target_start_hook.empty() && f->name == target_start_hook)
             || (stack_protector && (f->name == "__stack_chk_fail" || f->name == "__ftl_ssp_init"))
-            || (glibc_bridge && f->name == "__ftl_glibc_bridge_start")
+            || (glibc_bridge
+                && (f->name == "__ftl_glibc_bridge_start" || f->name == "__ftl_glibc_bridge_init"
+                    || f->name == "__ftl_glibc_bridge_fini"))
+            || f->external_export
             || (!m.main && !f->is_runtime && !(f->attrs & FnAttr::Internal));
         if (f->reachable) work.push_back(f);
     }

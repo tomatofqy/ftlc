@@ -856,6 +856,7 @@ struct Program {
             bool fp_noproto = false;
             bool fp_can_wide = false;
             bool is_weak_undef = false;
+            bool is_extern_c = false;
         };
         UnorderedMap<const Func*, FuncInfo> func_info;
         Vec<Func*> explicit_exports;

@@ -253,6 +253,7 @@ void write_func_header(BinWriter& w, const Function& f, const FuncLinkMeta& fm) 
     if (fm.is_weak_undef) mflags |= 1u << 6;
     if (!f.blocks.empty()) mflags |= 1u << 7;
     if (fm.fp_can_wide) mflags |= 1u << 8;
+    if (fm.is_extern_c) mflags |= 1u << 9;
     w.u16v(mflags);
     if (fm.disp_kind != DispKind::None) {
         w.str(fm.disp_key);
@@ -481,6 +482,7 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
         fh.meta.is_weak_undef = (mf & (1u << 6)) != 0;
         fh.has_body = (mf & (1u << 7)) != 0;
         fh.meta.fp_can_wide = (mf & (1u << 8)) != 0;
+        fh.meta.is_extern_c = (mf & (1u << 9)) != 0;
         if (fh.meta.disp_kind != DispKind::None) {
             fh.meta.disp_key = r.str();
             fh.meta.aux_key = r.str();
@@ -1892,7 +1894,39 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         }
     }
 
-    // Track exc_flag global.
+    // Track exc_flag global and resolve external native globals.
+    if (opts.native_syms || opts.export_extern_c || opts.allow_unresolved_extern_c) {
+        for (const auto& [key, gw] : glob_sym) {
+            Global& ng = out.globals[usize(gw.out_idx)];
+            if (gw.kind == LinkKind::ExternDecl && (opts.native_syms || opts.allow_unresolved_extern_c)) {
+                u64 sz = 0;
+                bool matched = false;
+                if (opts.native_syms) {
+                    if (auto it = opts.native_syms->find(key); it != opts.native_syms->end())
+                        matched = true, sz = it->second.second;
+                }
+                if (!matched && opts.allow_unresolved_extern_c && !key.empty() && !key.starts_with("__ftl")
+                    && key.find_first_of(":<>() ") == String::npos) {
+                    matched = true;
+                }
+                if (matched) {
+                    ng.name = key;
+                    ng.external_import = true;
+                    ng.size = max(ng.size, u32(sz));
+                    ng.zero = true;
+                    ng.data.clear();
+                }
+            } else if (opts.export_extern_c && (gw.kind == LinkKind::Strong || gw.kind == LinkKind::Weak)
+                       && !ng.tls && !ng.lazy_guard && !key.empty() && !key.starts_with("__")
+                       && !key.starts_with(".") && key.find_first_of(":<>() ") == String::npos
+                       && key != "environ" && key != "stdin" && key != "stdout" && key != "stderr"
+                       && key != "errno" && key != "optarg" && key != "optind" && key != "opterr"
+                       && key != "optopt" && key != "tzname" && key != "timezone" && key != "daylight") {
+                ng.name = key;
+                ng.external_export = true;
+            }
+        }
+    }
     for (usize u = 0; u < n_units; ++u) {
         if (units[u].exc_flag_global >= 0 && usize(units[u].exc_flag_global) < glob_maps[u].size()) {
             out.exc_flag = glob_maps[u][usize(units[u].exc_flag_global)];
@@ -1907,14 +1941,15 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         u32 def_unit = UINT32_MAX;
         u32 def_local = UINT32_MAX;
         bool has_body = false;
+        bool is_extern_c = false;
     };
-    auto fn_rank = [](LinkKind k, bool has_body) -> int {
+    auto fn_rank = [&](LinkKind k, bool has_body, usize unit_idx) -> int {
         if (!has_body && k != LinkKind::Dispatcher) return k == LinkKind::WeakUndef ? 0 : 1;
         switch (k) {
-            case LinkKind::Dispatcher: return 5;
-            case LinkKind::Strong: return 4;
-            case LinkKind::Comdat:
-            case LinkKind::Runtime: return 3;
+            case LinkKind::Dispatcher: return 6;
+            case LinkKind::Strong: return 5;
+            case LinkKind::Runtime: return (opts.bridge_override && unit_idx == 0) ? 4 : 3;
+            case LinkKind::Comdat: return 3;
             case LinkKind::Weak: return 2;
             default: return 1;
         }
@@ -2009,15 +2044,16 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             if (fresh) {
                 Function* nf = alloc_func_shell(fh, fh.name);
                 all_out_funcs.push_back(nf);
-                it->second = {nf, fh.meta.kind, u32(u), u32(f), fh.has_body};
+                it->second = {nf, fh.meta.kind, u32(u), u32(f), fh.has_body, fh.meta.is_extern_c};
                 if (fh.meta.is_main && fh.has_body) main_fn = nf;
             } else {
                 FuncWinner& fw = it->second;
+                fw.is_extern_c |= fh.meta.is_extern_c;
                 if (fw.kind == LinkKind::Strong && fw.has_body && fh.meta.kind == LinkKind::Strong && fh.has_body) {
                     fatal("multiple definition of '{}'", key);
                 }
-                int r_new = fn_rank(fh.meta.kind, fh.has_body);
-                int r_old = fn_rank(fw.kind, fw.has_body);
+                int r_new = fn_rank(fh.meta.kind, fh.has_body, u);
+                int r_old = fn_rank(fw.kind, fw.has_body, fw.def_unit);
                 if (r_new > r_old) {
                     // Adopt winning definition's attributes & ABI metadata.
                     Function* nf = fw.fn;
@@ -2051,6 +2087,23 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         if (fw.has_body) {
             body_jobs.push_back({fw.fn, fw.def_unit, fw.def_local});
             fw.fn->undefined = false;
+            fw.fn->c_linkage = fw.is_extern_c;
+            if (opts.export_extern_c && fw.is_extern_c && fw.kind != LinkKind::Runtime && !fw.fn->is_runtime
+                && fw.fn != main_fn && !key.starts_with("__ftl") && !key.starts_with("__tu")) {
+                fw.fn->name = key;
+                fw.fn->external_export = true;
+            }
+        } else if ((opts.native_syms || opts.allow_unresolved_extern_c)
+                   && (fw.is_extern_c || key.find_first_of(":<>() ") == String::npos)
+                   && ((opts.native_syms && opts.native_syms->contains(key))
+                       || (opts.allow_unresolved_extern_c && !fw.fn->is_runtime && !key.empty()
+                           && !key.starts_with("__ftl") && key.find_first_of(":<>() ") == String::npos))) {
+            fw.fn->name = key;
+            fw.fn->external_import = true;
+            fw.fn->undefined = false;
+            fw.fn->keeps_exc_flag = true;
+            fw.fn->exc_entry_clear = false;
+            if (fw.fn->reg_ret) out.has_external_reg_ret = true;
         } else {
             fw.fn->undefined = true;
         }
@@ -2536,6 +2589,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
 
     // Phase 5: Reachability BFS from main + roots -> populate out.funcs & check undefineds.
     out.main = main_fn;
+    out.init_fn = master_init;
     UnorderedSet<const Function*> visited;
     Vec<Function*> queue;
     auto enqueue = [&](Function* f) {
@@ -2544,10 +2598,15 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
     enqueue(main_fn);
     if (!main_fn && master_init) enqueue(master_init);
     for (const char* rname : {"__ftl_exit", "__ftl_ssp_init", "__ftl_glibc_bridge_start",
+                              "__ftl_glibc_bridge_init", "__ftl_glibc_bridge_fini",
                               "__ftl_glibc_bridge_thread_main", "__ftl_thread_main",
                               "__ftl_sig_dispatch", "__ftl_host_sigmask", "__stack_chk_fail",
                               "__ftl_tls_fini", "_start"}) {
         if (auto it = fn_sym.find(rname); it != fn_sym.end()) enqueue(it->second.fn);
+    }
+    if (opts.export_extern_c) {
+        for (Function* f : all_out_funcs)
+            if (f->external_export && !f->undefined && !f->blocks.empty()) enqueue(f);
     }
     if (!main_fn && opts.main_optional) {
         for (Function* f : all_out_funcs)
@@ -2570,6 +2629,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                     if (raw >= 0 && usize(raw) < out.string_used.size()) out.string_used[usize(raw)] = true;
                 }
                 if (i->op == Op::Call && i->callee) {
+                    if (i->callee->external_import) continue;
                     if (i->callee->undefined || i->callee->blocks.empty()) {
                         i->callee->undefined = true;
                         undef_calls.push_back({i->callee, f});

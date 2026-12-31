@@ -11,15 +11,17 @@ namespace Ftl::Backend {
 
 struct CodegenOptions {
     const char* input = nullptr;
+    u64 isa = 0;
+    IR::Function* stack_chk_fail = nullptr;
+    int stack_protector = 0;
     bool optimize = false;
     bool pie = false;
-    u64 isa = 0;
     bool debug = false;
     bool frame_pointer = false;
     bool cxx = true;
     bool symbols = false;
-    int stack_protector = 0;
-    IR::Function* stack_chk_fail = nullptr;
+    bool elf_object = false;
+    bool shared_lib = false;
 };
 
 struct ExecutableState;
@@ -96,9 +98,9 @@ struct CallConv {
 
 enum class RelocKind : u8 {
     CallRel32,   CallRel32Off,  Abs32,       Rel32,        Abs32Code,      FuncAbs32,
-    TableAbs32,  TpOff32,       A64Call26,   A64MovAbs32,  A64MovTpOff32,  A64AdrPage21,
-    A64Lo12,     FuncTable64,   TableRel32,  ImageMark,    ImageOff32,
-    A64TpSub12,
+    TableAbs32,  TpOff32,       GotTpOff32,  GotPcRel32,   A64Call26,      A64MovAbs32,
+    A64MovTpOff32, A64AdrPage21, A64Lo12,    FuncTable64,  TableRel32,     ImageMark,
+    ImageOff32,  A64TpSub12,
 };
 enum class ImageMark : u8 { Base, Relr, RelrEnd, Rela, RelaEnd, Relro, RelroEnd };
 struct Reloc {
@@ -148,6 +150,11 @@ struct LinkImage {
     bool symbols = false;
     bool cxx = true;
     bool pie = false;
+    bool elf_object = false;
+    bool shared_lib = false;
+    i64 elf_init_pos = -1;
+    i64 elf_fini_pos = -1;
+    i64 elf_main_pos = -1;
     const char* input = nullptr;
     Vec<FuncDebug> funcs;
 #if defined(FTL_OS_WINDOWS)
@@ -197,6 +204,9 @@ struct StartFixups {
 StartFixups start_fixups(const LinkImage& img, const IR::Module& m);
 usize text_start(const LinkImage& img);
 void write_executable(const char* path, LinkImage& img, IR::Module& m);
+#if defined(FTL_OS_LINUX)
+void write_elf_object(const char* path, LinkImage& img, IR::Module& m);
+#endif
 
 String object_file(const String& payload);
 StringView object_unit_section(StringView o);

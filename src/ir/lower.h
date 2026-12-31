@@ -24,7 +24,10 @@ struct LowerOptions {
     bool nonnull = false;
     bool link = false;
     bool unit_mode = false;
+    bool export_extern_c = false;
+    bool allow_unresolved_extern_c = false;
     const Vec<String>* units = nullptr;
+    const UnorderedMap<String, Pair<bool, u64>>* native_syms = nullptr; // name -> (is_func, size)
     UnorderedSet<const Func*>* reached = nullptr;
     Vec<UndefinedUse>* undefined = nullptr;
     UnitMeta* unit_meta = nullptr;

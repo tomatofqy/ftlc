@@ -24,6 +24,9 @@
 #include "support/scan.h"
 #include "support/track.h"
 #include "ir/passes.h"
+#if defined(FTL_OS_LINUX)
+#include "os/linux/native_elf.h"
+#endif
 #include "version.h"
 
 extern char** environ;
@@ -289,6 +292,10 @@ struct Options {
     bool plugin_trace = false;
     bool ir_link = true;
     bool ir_obj = true;
+#if defined(FTL_OS_LINUX)
+    Ftl::NativeElf::NativeLinkPlan native;
+    Vec<Pair<usize, String>> wl_order_flags;
+#endif
     enum class Pgo : u8 { None, Generate, Use } pgo = Pgo::None;
 };
 
@@ -869,8 +876,15 @@ constexpr StringView link_want_flag = "-fftl-link-want=";
 int main_argc;
 char** main_argv;
 
+bool is_shared_path(StringView p) {
+    usize sl = p.rfind('/');
+    StringView base = sl == StringView::npos ? p : p.substr(sl + 1);
+    return base.ends_with(".so") || base.contains(".so.");
+}
+
 bool is_object_path(StringView p) {
-    return p.ends_with(".o") || p.ends_with(".a") || p.ends_with(".obj") || p.ends_with(".lo");
+    return p.ends_with(".o") || p.ends_with(".a") || p.ends_with(".obj") || p.ends_with(".lo")
+        || (Ftl::target_os_linux && Ftl::target_is_x64 && is_shared_path(p));
 }
 
 Options parse_args(int argc, char** argv) {
@@ -1004,8 +1018,59 @@ Options parse_args(int argc, char** argv) {
                 StringView flag = StringView(a).substr(at, e - at);
                 if (Ftl::target_can_pie && (flag == "-pie" || flag == "--pie" || flag == "-static-pie" || flag == "-pic-executable" || flag == "--pic-executable")) o.link.pie = true, pie_flag = a;
                 if (Ftl::target_can_pie && (flag == "-no-pie" || flag == "--no-pie")) o.link.pie = false;
-                if (flag == "-shared" || flag == "--shared" || flag == "-Bshareable")
+                if (flag == "-shared" || flag == "--shared" || flag == "-Bshareable") {
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+                    o.native.build_shared = true;
+#else
                     option_error("'%s': FTLC does not build shared libraries (it writes executables only)", a.c_str());
+#endif
+                }
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+                if (flag == "-r" || flag == "--relocatable") o.native.emit_elf_object = true;
+                else if (flag == "--export-dynamic" || flag == "-E") o.native.export_dynamic = true;
+                else if (flag == "--disable-new-dtags") o.native.disable_new_dtags = true;
+                else if (flag == "--enable-new-dtags") o.native.disable_new_dtags = false;
+                else if (flag == "--whole-archive" || flag == "--no-whole-archive"
+                         || flag == "--as-needed" || flag == "--no-as-needed"
+                         || flag == "--start-group" || flag == "--end-group"
+                         || flag == "-(" || flag == "-)"
+                         || flag == "-Bstatic" || flag == "-Bdynamic")
+                    o.wl_order_flags.push_back({o.inputs.size(), String(flag)});
+                else if (flag == "-rpath" || flag == "--rpath" || flag == "-R") {
+                    if (e < a.size()) {
+                        usize nv = e + 1;
+                        e = min(a.find(',', nv), a.size());
+                        o.native.rpaths.push_back(a.substr(nv, e - nv));
+                    }
+                    continue;
+                } else if (flag.starts_with("-rpath=") || flag.starts_with("--rpath=")) {
+                    o.native.rpaths.push_back(String(flag.substr(flag.find('=') + 1)));
+                    continue;
+                } else if (flag.starts_with("-R") && flag.size() > 2) {
+                    o.native.rpaths.push_back(String(flag.substr(2)));
+                    continue;
+                } else if (flag == "-soname" || flag == "--soname" || flag == "-h") {
+                    if (e < a.size()) {
+                        usize nv = e + 1;
+                        e = min(a.find(',', nv), a.size());
+                        o.native.soname = a.substr(nv, e - nv);
+                    }
+                    continue;
+                } else if (flag.starts_with("-soname=") || flag.starts_with("--soname=")) {
+                    o.native.soname = String(flag.substr(flag.find('=') + 1));
+                    continue;
+                } else if (flag == "--dynamic-linker" || flag == "-dynamic-linker" || flag == "-I") {
+                    if (e < a.size()) {
+                        usize nv = e + 1;
+                        e = min(a.find(',', nv), a.size());
+                        o.native.dynamic_linker = a.substr(nv, e - nv);
+                    }
+                    continue;
+                } else if (flag.starts_with("--dynamic-linker=") || flag.starts_with("-dynamic-linker=")) {
+                    o.native.dynamic_linker = String(flag.substr(flag.find('=') + 1));
+                    continue;
+                }
+#endif
                 if (Ftl::target_os_windows && (stack_size || flag == "--stack" || flag.starts_with("--stack="))) {
                     String n(stack_size ? flag : flag.substr(min<usize>(8, flag.size())));
                     stack_size = flag == "--stack";
@@ -1050,7 +1115,11 @@ Options parse_args(int argc, char** argv) {
                  || f_switch("common", o.link.common)
                  || f_switch("ir-link", o.ir_link)
                  || f_switch("ir-obj", o.ir_obj)) {
-        } else if (a == "-fstack-protector" || a == "-fstack-protector-strong" || a == "-fstack-protector-all"
+        }
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+        else if (a == "-felf-object") o.native.emit_elf_object = true;
+#endif
+        else if (a == "-fstack-protector" || a == "-fstack-protector-strong" || a == "-fstack-protector-all"
                    || a == "-fno-stack-protector") {
             ssp_given = true;
             o.link.ssp = a == "-fstack-protector", o.link.ssp_strong = a == "-fstack-protector-strong";
@@ -1278,9 +1347,18 @@ Options parse_args(int argc, char** argv) {
             while (++i < argc) o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
         else if (a == "--param" && i + 1 < argc) ++i;
         else if (a.starts_with("--param=")) continue;
-        else if (a == "-shared")
+        else if (a == "-shared") {
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+            o.native.build_shared = true;
+#else
             option_error("'%s': FTLC does not build shared libraries (it writes executables only)",
                          a.c_str());
+#endif
+        }
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+        else if (a == "-felf-object" || a == "-r") o.native.emit_elf_object = true;
+        else if (a == "-rdynamic") o.native.export_dynamic = true;
+#endif
         else if (a == "-pg" || a == "--coverage")
             option_error("'%s': FTLC does not support profiling or coverage",
                        a.c_str());
@@ -1343,7 +1421,9 @@ Options parse_args(int argc, char** argv) {
         if (!Ftl::target_is_x64 && (o.input_langs[k] >= Options::Lang::Asm || (by_ext && asm_extension(base))))
             Ftl::fatal("'%s': assembly source files are supported on x86-64 only (this ftlc targets %s)", o.inputs[k],
                        Ftl::target_name().c_str());
-        if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib")))
+        if (by_ext && (base.ends_with(".dylib")
+                       || (!(Ftl::target_os_linux && Ftl::target_is_x64)
+                           && (base.ends_with(".so") || base.contains(".so.")))))
             Ftl::fatal("'%s': FTLC does not link shared libraries%s", o.inputs[k],
                        Ftl::target_has_glibc_bridge ? "; a program built with -fdlopen can open one with dlopen"
                        : Ftl::target_loads_libraries ? "; a program can open one with dlopen" : "");
@@ -3062,6 +3142,197 @@ static void report_missed_tail_calls(const ThinVec<Ftl::IR::MustTail>& list) {
     if (lift) diag_set_no_warnings(true);
 }
 
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+static bool is_ftlc_archive(StringView d, const String& path) {
+    bool thin = d.starts_with("!<thin>\n");
+    if (!thin && !d.starts_with("!<arch>\n")) return false;
+    StringView long_names;
+    String base_dir = Ftl::NativeElf::dir_name(path) + "/";
+    for (usize at = 8; at + 60 <= d.size();) {
+        StringView name = d.substr(at, 16);
+        usize size = std::strtoull(String(d.substr(at + 48, 10)).c_str(), nullptr, 10);
+        StringView body = d.substr(at + 60, min(size, d.size() - at - 60));
+        bool table = name.starts_with("/ ") || name.starts_with("// ") || name.starts_with("/SYM64/");
+        if (name.starts_with("// ")) long_names = body;
+        usize off = name[0] == '/' && !table ? std::strtoull(String(name.substr(1)).c_str(), nullptr, 10) : ~usize{0};
+        StringView m = off < long_names.size() ? long_names.substr(off) : name;
+        String member(m.substr(0, m.find(off < long_names.size() ? "/\n" : "/")));
+        if (member.starts_with("__.SYMDEF")) table = true;
+        if (!table) {
+            if (thin) {
+                String file = member.starts_with('/') ? member : base_dir + member;
+                String mem = read_file(file.c_str());
+                return !Ftl::Backend::object_unit_section(mem).empty();
+            }
+            return !Ftl::Backend::object_unit_section(body).empty();
+        }
+        if (size >= d.size() - at - 60) break;
+        at += 60 + size + (size & 1);
+    }
+    return false;
+}
+
+static bool load_native_shared(const String& path, Ftl::NativeElf::NativeLinkPlan& plan, int depth = 0,
+                               bool from_dash_l = false) {
+    if (depth > 8) return false;
+    String data = read_file(path.c_str());
+    Ftl::NativeElf::NativeSharedLib sl;
+    if (Ftl::NativeElf::parse_elf_shared(data, path, sl, from_dash_l)) {
+        for (const auto& [k, s] : sl.syms) Ftl::NativeElf::merge_sym(plan.sym_map, s);
+        plan.inputs.push_back({Ftl::NativeElf::NativeInputKind::SharedLib, path, sl.soname});
+        plan.shared_libs.push_back(std::move(sl));
+        plan.has_native_shared = true;
+        return true;
+    }
+    Vec<String> script_paths;
+    if (Ftl::NativeElf::parse_ld_script(data, path, script_paths)) {
+        bool any = false;
+        for (const String& sp : script_paths) {
+            if (sp.starts_with("-l") || !file_exists(sp)) continue;
+            String sd = read_file(sp.c_str());
+            if (Ftl::NativeElf::is_elf64_x64(sd) && Ftl::NativeElf::elf64_type(sd) == 3) {
+                any |= load_native_shared(sp, plan, depth + 1, from_dash_l);
+            } else if (sd.starts_with("!<arch>\n") || sd.starts_with("!<thin>\n")) {
+                Ftl::NativeElf::parse_native_archive_syms(sd, sp, plan.sym_map,
+                                                          [](const char* f) { return read_file(f); });
+                plan.inputs.push_back({Ftl::NativeElf::NativeInputKind::Archive, sp, {}});
+                plan.has_native_objs = true;
+                any = true;
+            }
+        }
+        return any;
+    }
+    return false;
+}
+
+static bool load_native_obj_or_archive(const String& path, StringView data, Ftl::NativeElf::NativeLinkPlan& plan,
+                                       bool from_dash_l = false) {
+    if (Ftl::NativeElf::is_elf64_x64(data) && Ftl::NativeElf::elf64_type(data) == 1) {
+        Ftl::NativeElf::parse_elf_relocatable_syms(data, plan.sym_map);
+        plan.inputs.push_back({Ftl::NativeElf::NativeInputKind::Object, path, {}});
+        plan.has_native_objs = true;
+        return true;
+    }
+    if (data.starts_with("!<arch>\n") || data.starts_with("!<thin>\n")) {
+        Ftl::NativeElf::parse_native_archive_syms(data, path, plan.sym_map,
+                                                  [](const char* f) { return read_file(f); });
+        plan.inputs.push_back({Ftl::NativeElf::NativeInputKind::Archive, path, {}});
+        plan.has_native_objs = true;
+        return true;
+    }
+    return load_native_shared(path, plan, 0, from_dash_l);
+}
+
+static UnorderedMap<String, Pair<bool, u64>> build_native_syms_map(const Ftl::NativeElf::NativeLinkPlan& plan) {
+    UnorderedMap<String, Pair<bool, u64>> out;
+    out.reserve(plan.sym_map.size());
+    for (const auto& [k, s] : plan.sym_map) out.emplace(k, Pair<bool, u64>{s.is_func, s.size});
+    return out;
+}
+
+static String build_glibc_bridge_ir_unit(const Options& opt) {
+    using namespace Ftl;
+    static constexpr StringView src =
+        "void* dlopen(const char*, int);\n"
+        "void* dlsym(void*, const char*);\n"
+        "int dlclose(void*);\n"
+        "char* dlerror(void);\n"
+        "int dladdr(const void*, void*);\n"
+        "int pthread_create(unsigned long*, const void*, void*(*)(void*), void*);\n"
+        "int pthread_join(unsigned long, void**);\n"
+        "void pthread_exit(void*);\n"
+        "unsigned long pthread_self(void);\n"
+        "int fork(void);\n"
+        "void exit(int);\n"
+        "void __ftl_callback_enter(void);\n"
+        "void __ftl_bridge_keep(void) {\n"
+        "  (void)dlopen; (void)dlsym; (void)dlclose; (void)dlerror; (void)dladdr;\n"
+        "  (void)pthread_create; (void)pthread_join; (void)pthread_exit; (void)pthread_self;\n"
+        "  (void)fork; (void)exit; (void)__ftl_callback_enter;\n"
+        "}\n";
+    bool saved_bridge = Ftl::glibc_bridge;
+    bool saved_no_warn = Ftl::diag_no_warnings();
+    Ftl::glibc_bridge = true;
+    Ftl::diag_set_no_warnings(true);
+    LexResult lx;
+    PreludeSelection sel = prelude_selection(src, nullptr, false);
+    auto [img, img_size] = library_image();
+    LibraryLoad load;
+    bool from_image = load_library_image(img, img_size, false, opt.strict_std, sel.headers, sel.all, lx, load,
+                                         !Ftl::debug_env().libimage);
+    if (!from_image) {
+        init_keywords();
+        lex_options.cxx = false;
+        set_diag_file("<ftlc runtime>");
+        lex(StringView(runtime_source), lx, true);
+        lx.runtime_end = lx.tokens.size() - 1;
+        set_diag_file("<ftlc prelude>");
+        lex_prelude(sel, false, lx);
+    }
+    lex_options.cxx = false;
+    usize user_start = from_image ? 0 : lx.tokens.size() - 1;
+    set_diag_file("<ftlc glibc bridge>");
+    diag_set_source(src.data(), src.size());
+    lex_options.line_map = nullptr;
+    lex_options.spellings = false;
+    lex_options.files = nullptr;
+    lex_options.defer_macros = {};
+    lex(src, lx, false, from_image ? place_library_tokens : nullptr, &load);
+    if (from_image) user_start = reload_library_for_pasted_names(load, lx);
+    bool saved_mo = parse_setup.main_optional, saved_ir = parse_setup.ir_unit_mode;
+    parse_setup.main_optional = true;
+    parse_setup.ir_unit_mode = true;
+    Program prog = parse(lx, user_start, false);
+    parse_setup.main_optional = saved_mo;
+    parse_setup.ir_unit_mode = saved_ir;
+    Ftl::diag_set_no_warnings(saved_no_warn);
+    Ftl::glibc_bridge = saved_bridge;
+    if (diag_errors() || !prog.ir_link) return {};
+    IR::LowerOptions lo;
+    lo.lifetime_marks = opt.opt_level > 0;
+    lo.link = false;
+    lo.unit_mode = true;
+    IR::UnitMeta um;
+    Vec<IR::Function*> all_funcs;
+    Vec<IR::UndefinedUse> unused_undefs;
+    lo.undefined = &unused_undefs;
+    lo.unit_meta = &um;
+    lo.unit_all_funcs = &all_funcs;
+    IR::Module mod = IR::lower(prog, lo);
+    return IR::serialize_ir_unit(mod, all_funcs, um);
+}
+
+static void populate_native_dyn(const Options& opt, Ftl::IR::Module& mod) {
+    mod.native_dyn.needed_libs.clear();
+    for (const auto& sl : opt.native.shared_libs) mod.native_dyn.needed_libs.push_back(sl.soname);
+    mod.native_dyn.rpaths = opt.native.rpaths;
+    mod.native_dyn.dynamic_linker = opt.native.dynamic_linker;
+    mod.native_dyn.disable_new_dtags = opt.native.disable_new_dtags;
+}
+
+int invoke_system_linker(const Options& opt, const String& ftlc_obj);
+
+static void write_linked_output(const Options& opt, Ftl::Backend::Executable& exe, Ftl::IR::Module& mod) {
+    populate_native_dyn(opt, mod);
+    if (!opt.native.use_et_rel() || opt.native.emit_elf_object) {
+        exe.write(opt.output.c_str());
+        return;
+    }
+    String tmpl = Ftl::temp_root() + "/ftlc-elf-XXXXXX";
+    int fd = mkstemp(tmpl.data());
+    if (fd < 0) Ftl::fatal("cannot create temporary ELF object file: {}", std::strerror(errno));
+    close(fd);
+    String obj = tmpl + ".o";
+    unlink(tmpl.c_str());
+    exe.write(obj.c_str());
+    struct Guard {
+        String p;
+        ~Guard() { unlink(p.c_str()); }
+    } cleanup{obj};
+    invoke_system_linker(opt, obj);
+}
+#endif
+
 int compile_ir_link(Options& opt, Vec<Unit>& units) {
     using namespace Ftl;
     Ftl::loop_stats_on = opt.time_phases;
@@ -3073,20 +3344,39 @@ int compile_ir_link(Options& opt, Vec<Unit>& units) {
 
     bool cxx = false;
     opt.isa = 0;
+    bool any_no_bridge = false;
     for (const Unit& u : units) {
         cxx |= u.cxx;
         if (!opt.level_given) opt.opt_level = max(opt.opt_level, u.opt_level);
         opt.isa |= u.isa;
+        if (u.link.glibc_bridge && !opt.no_glibc_bridge) opt.link.glibc_bridge = true;
+        else any_no_bridge = true;
     }
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+    if (opt.native.needs_glibc_bridge()) opt.link.glibc_bridge = true;
+#endif
+    code_flags(opt);
     set_target_vector_bytes(opt.isa & Avx2 ? 32 : 16);
     if constexpr (Ftl::target_fma_is_baseline) opt.isa |= Fma;
     target_isa_bits = opt.isa;
     target_attr_isa = Ftl::target_is_x64 ? target_attr_isa_x64 : nullptr;
 
     Vec<StringView> blobs;
-    blobs.reserve(units.size());
+    blobs.reserve(units.size() + 1);
     Vec<String> unit_names;
-    unit_names.reserve(units.size());
+    unit_names.reserve(units.size() + 1);
+    String bridge_blob;
+    bool bridge_override = false;
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+    if (opt.link.glibc_bridge && any_no_bridge) {
+        bridge_blob = build_glibc_bridge_ir_unit(opt);
+        if (!bridge_blob.empty()) {
+            blobs.push_back(bridge_blob);
+            unit_names.push_back("<ftlc glibc bridge>");
+            bridge_override = true;
+        }
+    }
+#endif
     for (const Unit& u : units) {
         blobs.push_back(u.ir);
         unit_names.push_back(u.shown.empty() ? u.path : u.shown);
@@ -3094,7 +3384,19 @@ int compile_ir_link(Options& opt, Vec<Unit>& units) {
     String fallback;
     Vec<Pair<IR::Function*, IR::Function*>> undef_calls;
     IR::LinkIrOptions li_opts;
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+    UnorderedMap<String, Pair<bool, u64>> native_syms = build_native_syms_map(opt.native);
+    li_opts.main_optional = opt.assembly || opt.reactor || opt.native.use_et_rel();
+    li_opts.export_extern_c = opt.native.use_et_rel();
+    li_opts.allow_unresolved_extern_c = opt.native.emit_elf_object || opt.native.build_shared;
+    li_opts.bridge_override = bridge_override;
+    if (!native_syms.empty()) li_opts.native_syms = &native_syms;
+#else
     li_opts.main_optional = opt.assembly || opt.reactor;
+    (void)any_no_bridge;
+    (void)bridge_blob;
+    (void)bridge_override;
+#endif
     li_opts.reactor = opt.reactor;
     li_opts.assembly = opt.assembly;
     li_opts.unit_names = &unit_names;
@@ -3129,10 +3431,16 @@ int compile_ir_link(Options& opt, Vec<Unit>& units) {
     co.symbols = opt.assembly;
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+    co.elf_object = opt.native.use_et_rel();
+    co.shared_lib = opt.native.build_shared;
+    co.pie = co.elf_object ? true : (opt.link.pie && !opt.link.glibc_bridge);
+#else
     co.pie = opt.link.pie && !opt.link.glibc_bridge;
+#endif
     Backend::Executable exe(co);
     static Backend::FuncMemo memo;
-    if (Ftl::target_is_x64 && !opt.emit_ir && !co.debug && !co.symbols && !debug_env().syms) {
+    if (Ftl::target_is_x64 && !opt.emit_ir && !co.debug && !co.symbols && !co.elf_object && !debug_env().syms) {
 #if defined(FTL_ARCH_X64)
         exe.copies = true;
 #endif
@@ -3157,7 +3465,11 @@ int compile_ir_link(Options& opt, Vec<Unit>& units) {
     if (cache_session) cache_session->inputs_done();
     String exe_bytes;
     if (cache_session) Ftl::output_copy = &exe_bytes;
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+    write_linked_output(opt, exe, mod);
+#else
     exe.write(opt.output.c_str());
+#endif
     Ftl::output_copy = nullptr;
     if (cache_session) cache_session->wrote('x', opt.output, std::move(exe_bytes));
 
@@ -3289,6 +3601,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if (u.link.*f.flag != LinkFlags{}.*f.flag) opt.link.*f.flag = u.link.*f.flag;
         }
         if (opt.no_glibc_bridge) opt.link.glibc_bridge = false;
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+        if (opt.native.needs_glibc_bridge()) opt.link.glibc_bridge = true;
+#endif
         code_flags(opt);
         opt.input = (u0.shown.empty() ? u0.path : u0.shown).c_str();
         every_header = !pull_units(*units, plan, main_lines);
@@ -3543,7 +3858,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!object && !lx.plugins_used.empty())
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+    parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.native.use_et_rel();
+#else
     parse_setup.main_optional = opt.assembly || object || opt.reactor;
+#endif
     parse_setup.ir_unit_mode = object && opt.ir_obj && !opt.syntax_only && opt.pgo == Options::Pgo::None;
     Program prog = parse(lx, user_start, cxx);
     parse_setup.ir_unit_mode = false;
@@ -3623,7 +3942,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             prog.host_names[*it][2] = interner().intern(name) + 1;
             if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
         }
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+    if (!prog.main && !opt.assembly && !opt.reactor && !opt.native.use_et_rel()) {
+#else
     if (!prog.main && !opt.assembly && !opt.reactor) {
+#endif
         link_again(prog, {}, "main");
         fatal("undefined reference to 'main'");
     }
@@ -3669,6 +3992,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<IR::UndefinedUse> undefined_uses;
     lo.undefined = &undefined_uses;
     lo.link = !opt.assembly;
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+    UnorderedMap<String, Pair<bool, u64>> native_syms = build_native_syms_map(opt.native);
+    if (!native_syms.empty()) lo.native_syms = &native_syms;
+    lo.export_extern_c = opt.native.use_et_rel();
+    lo.allow_unresolved_extern_c = opt.native.emit_elf_object || opt.native.build_shared;
+#endif
     static const Program* linked = nullptr;
     linked = &prog;
     if (!dropped_members.empty()) IR::undefined_vars_hook = [] { link_again(*linked, {}); };
@@ -3726,14 +4055,20 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.symbols = opt.assembly;
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+    co.elf_object = opt.native.use_et_rel();
+    co.shared_lib = opt.native.build_shared;
+    co.pie = co.elf_object ? true : (opt.link.pie && !opt.link.glibc_bridge);
+#else
     co.pie = opt.link.pie && !opt.link.glibc_bridge;
+#endif
     Backend::Executable exe(co);
     bool inline_notes = opt.opt_level > 0 && warn_on(Warn::Perf);
     if (inline_notes) IR::collect_inline_notes(true);
     bool facts = !opt.facts.empty() && !opt.emit_ir;
     static Backend::FuncMemo memo;
     if (Ftl::target_is_x64 && !opt.emit_ir && !inline_notes && !facts && opt.pgo == Options::Pgo::None && !co.debug
-        && !co.symbols && !debug_env().syms) {
+        && !co.symbols && !co.elf_object && !debug_env().syms) {
 #if defined(FTL_ARCH_X64)
         exe.copies = true;
 #endif
@@ -3809,7 +4144,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (cache_session) cache_session->inputs_done();
     String exe_bytes;
     if (cache_session) Ftl::output_copy = &exe_bytes;
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+    write_linked_output(opt, exe, mod);
+#else
     exe.write(opt.output.c_str());
+#endif
     Ftl::output_copy = nullptr;
     if (cache_session) cache_session->wrote('x', opt.output, std::move(exe_bytes));
     {
@@ -3954,6 +4293,9 @@ bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache:
         || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty()
         || opt.fix != Ftl::FixMode::Off)
         return false;
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+    if (opt.native.active() || !opt.libs.empty()) return false;
+#endif
     usize sources = 0;
     for (const char* in : opt.inputs) {
         if (in[0] == '-' && !in[1]) return false;
@@ -3991,6 +4333,49 @@ bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache:
 }
 
 #include "driver/run.cpp"
+
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+int invoke_system_linker(const Options& opt, const String& ftlc_obj) {
+    Vec<String> args;
+    const char* ld_env = std::getenv("FTLC_LD");
+    args.push_back(ld_env && *ld_env ? String(ld_env) : String("cc"));
+    if (opt.native.build_shared) {
+        args.push_back("-shared");
+        if (!opt.native.soname.empty()) args.push_back("-Wl,-soname," + opt.native.soname);
+    } else if (!opt.explicit_pie.empty()) {
+        args.push_back(opt.link.pie ? "-pie" : "-no-pie");
+    }
+    if (opt.native.export_dynamic) args.push_back("-rdynamic");
+    if (opt.native.disable_new_dtags) args.push_back("-Wl,--disable-new-dtags");
+    if (!opt.native.dynamic_linker.empty()) args.push_back("-Wl,--dynamic-linker=" + opt.native.dynamic_linker);
+    args.push_back("-o");
+    args.push_back(opt.output);
+    if (!ftlc_obj.empty()) args.push_back(ftlc_obj);
+    for (const String& d : opt.lib_dirs) args.push_back("-L" + d);
+    for (const String& rp : opt.native.rpaths) args.push_back("-Wl,-rpath," + rp);
+    for (const auto& in : opt.native.inputs) {
+        using K = Ftl::NativeElf::NativeInputKind;
+        switch (in.kind) {
+            case K::SharedLib:
+            case K::Object:
+            case K::Archive: args.push_back(in.value); break;
+            case K::WholeArchiveStart: args.push_back("-Wl,--whole-archive"); break;
+            case K::WholeArchiveEnd: args.push_back("-Wl,--no-whole-archive"); break;
+            case K::AsNeededStart: args.push_back("-Wl,--as-needed"); break;
+            case K::AsNeededEnd: args.push_back("-Wl,--no-as-needed"); break;
+            case K::LibFlag: args.push_back("-l" + in.value); break;
+            case K::LibDirFlag: args.push_back("-L" + in.value); break;
+            case K::WlFlag: args.push_back("-Wl," + in.value); break;
+        }
+    }
+    for (const String& lib : opt.native.extra_libs) args.push_back("-l" + lib);
+    args.push_back("-ldl");
+    args.push_back("-lpthread");
+    int st = Ftl::Run::exit_status(Ftl::Run::spawn(args, -1, -1, -1, 0));
+    if (st != 0) Ftl::fatal("system linker '{}' failed with exit code {}", args[0], st);
+    return 0;
+}
+#endif
 
 static char crash_line[1024];
 static usize crash_at = 0, crash_len = 0;
@@ -4321,6 +4706,14 @@ int compile_main(Options& opt) {
         return status;
     }
     if (opt.compile_only || opt.syntax_only) {
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+        if (opt.compile_only && !opt.syntax_only && opt.native.emit_elf_object) {
+            if (!opt.output_set && opt.inputs.size() == 1) opt.output = source_stem(opt.inputs[0]) + ".o", opt.output_set = true;
+            opt.compile_only = false;
+        }
+#endif
+    }
+    if (opt.compile_only || opt.syntax_only) {
         if (!opt.facts.empty() && opt.compile_only && !Ftl::diag_no_warnings())
             Ftl::diag_driver_message(false, "--facts is written by the link: an object leaves optimization to it");
         Vec<const char*> sources;
@@ -4349,6 +4742,117 @@ int compile_main(Options& opt) {
         }
         return status;
     }
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+    static const char* const sys_lib_dirs[] = {
+        "/usr/local/lib", "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
+        "/usr/lib64", "/lib64", "/usr/lib", "/lib"
+    };
+    Vec<Vec<Unit>> lib_units(opt.libs.size());
+    Vec<String> lib_paths(opt.libs.size());
+    Vec<u8> lib_is_native(opt.libs.size(), 0);
+    bool libs_linked = false;
+    auto find_lib_file = [&](const String& name, const Vec<String>& dirs, bool allow_so) -> String {
+        for (const String& dir : dirs) {
+            if (name.starts_with(':')) {
+                String p = dir + "/" + name.substr(1);
+                if (file_exists(p)) return p;
+                continue;
+            }
+            String pa = dir + "/lib" + name + ".a";
+            if (file_exists(pa)) {
+                String d = read_file(pa.c_str());
+                if (is_ftlc_archive(d, pa)) return pa;
+            }
+            if (allow_so) {
+                String pso = dir + "/lib" + name + ".so";
+                if (file_exists(pso)) return pso;
+            }
+            if (file_exists(pa)) return pa;
+        }
+        return {};
+    };
+    Vec<String> sys_dirs_vec;
+    for (const char* d : sys_lib_dirs) sys_dirs_vec.push_back(d);
+    for (usize l = 0; l < opt.libs.size() && !opt.assembly; ++l) {
+        const String& name = opt.libs[l].second;
+        String p = find_lib_file(name, opt.lib_dirs, true);
+        if (p.empty() && runtime_library(name)) {
+            opt.native.extra_libs.push_back(name);
+            continue;
+        }
+        if (p.empty()) p = find_lib_file(name, sys_dirs_vec, true);
+        if (p.empty()) Ftl::fatal("-l%s: library not found", name.c_str());
+        String d = read_file(p.c_str());
+        if (is_ftlc_archive(d, p)) {
+            if (!contains(lib_paths.begin(), lib_paths.begin() + l, p))
+                read_objects(p.c_str(), lib_units[l], runtime_library(name));
+            lib_paths[l] = std::move(p);
+            libs_linked |= !lib_units[l].empty();
+        } else {
+            lib_paths[l] = std::move(p);
+            lib_is_native[l] = 1;
+        }
+    }
+    Vec<Unit> units;
+    bool sources = false;
+    StringSet archives;
+    auto first_mention = [&](const String& p) {
+        return !p.ends_with(".a") || archives.insert(canonical_path(p)).second;
+    };
+    for (usize k = 0; k <= opt.inputs.size(); ++k) {
+        for (const auto& wf : opt.wl_order_flags) {
+            if (wf.first != k) continue;
+            using K = Ftl::NativeElf::NativeInputKind;
+            if (wf.second == "--whole-archive") opt.native.inputs.push_back({K::WholeArchiveStart, {}, {}});
+            else if (wf.second == "--no-whole-archive") opt.native.inputs.push_back({K::WholeArchiveEnd, {}, {}});
+            else if (wf.second == "--as-needed") opt.native.inputs.push_back({K::AsNeededStart, {}, {}});
+            else if (wf.second == "--no-as-needed") opt.native.inputs.push_back({K::AsNeededEnd, {}, {}});
+            else opt.native.inputs.push_back({K::WlFlag, wf.second, {}});
+        }
+        for (usize l = 0; l < opt.libs.size(); ++l) {
+            if (opt.libs[l].first != k) continue;
+            if (lib_is_native[l]) {
+                String d = read_file(lib_paths[l].c_str());
+                if (!load_native_obj_or_archive(lib_paths[l], d, opt.native, true))
+                    Ftl::fatal("'%s': unsupported native library format", lib_paths[l].c_str());
+            } else if (!lib_units[l].empty() && first_mention(lib_paths[l])) {
+                std::ranges::move(lib_units[l], std::back_inserter(units));
+            }
+        }
+        if (k == opt.inputs.size()) break;
+        const char* in = opt.inputs[k];
+        if (!is_object_path(in)) {
+            units.push_back(unit_from_source(opt, in, &opt.include_dirs, k)), units.back().fresh = sources = true;
+        } else if (is_shared_path(in)) {
+            if (!load_native_shared(in, opt.native))
+                Ftl::fatal("'%s': not a valid x86-64 ELF shared library", in);
+        } else {
+            String d = read_file(in);
+            bool is_ftlc = !Ftl::Backend::object_unit_section(d).empty() || is_ftlc_archive(d, in);
+            if (is_ftlc) {
+                if (first_mention(in)) read_objects(in, units);
+            } else if (!load_native_obj_or_archive(in, d, opt.native)) {
+                read_objects(in, units);
+            }
+        }
+    }
+    if (opt.native.needs_glibc_bridge()) opt.link.glibc_bridge = true;
+    if (opt.inputs.size() == 1 && !is_object_path(opt.input) && !libs_linked && !opt.native.active()
+        && input_lang(opt, opt.input) < Options::Lang::Asm)
+        return compile(opt, nullptr, nullptr);
+    if (units.empty() && opt.native.has_native_objs && !opt.native.emit_elf_object)
+        return invoke_system_linker(opt, {});
+    select_members(units);
+    if (opt.level_default) {
+        int objects = -1;
+        for (const Unit& u : units) objects = u.fresh ? objects : max(objects, u.opt_level);
+        if (objects >= 0) {
+            opt.opt_level = objects;
+            for (Unit& u : units) u.opt_level = u.fresh ? objects : u.opt_level;
+        }
+    }
+    if (units.empty()) Ftl::fatal("undefined reference to 'main'");
+#else
     Vec<Vec<Unit>> lib_units(opt.libs.size());
     Vec<String> lib_paths(opt.libs.size());
     bool libs_linked = false;
@@ -4396,6 +4900,7 @@ int compile_main(Options& opt) {
         }
     }
     if (units.empty()) Ftl::fatal("undefined reference to 'main'");
+#endif
     if (!opt.link.glibc_bridge && !opt.no_glibc_bridge && !Ftl::diag_no_warnings()
         && std::any_of(units.begin(), units.end(), [](const Unit& u) { return u.link.glibc_bridge; })) {
         if (!opt.explicit_pie.empty())

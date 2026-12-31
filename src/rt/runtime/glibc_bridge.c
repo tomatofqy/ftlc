@@ -85,7 +85,10 @@ static void __ftl_glibc_bridge_at_exit(long which) {
 }
 
 void __ftl_glibc_bridge_enter(void);
-void __ftl_glibc_bridge_start(long argc, char** argv, long rtld_fini) {
+static int __ftl_glibc_bridge_inited;
+extern char** environ;
+extern unsigned long* __ftl_envp;
+static void __ftl_glibc_bridge_resolve_slots(void) {
   long* slot = (long*)&__ftl_glibc_bridge_slots;
   const char* name = "dlsym\0dlerror\0dlopen\0dlclose\0dladdr\0exit\0pthread_join\0pthread_getattr_np\0pthread_attr_getstack\0pthread_attr_destroy\0pthread_attr_init\0pthread_attr_setstack\0pthread_attr_setstacksize\0pthread_create\0pthread_self\0pthread_key_create\0pthread_setspecific\0pthread_exit\0fork\0__errno_location\0__cxa_atexit\0__libc_start_main\0";
   slot[0] = __ftl_glibc_bridge_dlsym;
@@ -98,9 +101,26 @@ void __ftl_glibc_bridge_start(long argc, char** argv, long rtld_fini) {
       abort();
     }
   }
+}
+void __ftl_glibc_bridge_init(void) {
+  if (__ftl_glibc_bridge_inited) return;
+  __ftl_glibc_bridge_inited = 1;
+  __ftl_glibc_bridge_resolve_slots();
+  __FTL_XADD4(&__ftl_live_threads, 1);
+  __builtin_syscall(__FTL_NR_mprotect, (long)&__ftl_glibc_bridge_slots, 4096, 1);
+  long ep = __ftl_glibc_bridge_call(0, (long)"environ", 0, 0, __ftl_glibc_bridge_slots.dlsym);
+  if (ep && !environ) {
+    char** env = *(char***)ep;
+    environ = env;
+    __ftl_envp = (unsigned long*)env;
+  }
+}
+void __ftl_glibc_bridge_start(long argc, char** argv, long rtld_fini) {
+  __ftl_glibc_bridge_inited = 1;
+  __ftl_glibc_bridge_resolve_slots();
   __ftl_glibc_bridge_slots.rtld_fini = rtld_fini;
   __FTL_XADD4(&__ftl_live_threads, 1);
-  __builtin_syscall(__FTL_NR_mprotect, (long)slot, 4096, 1);
+  __builtin_syscall(__FTL_NR_mprotect, (long)&__ftl_glibc_bridge_slots, 4096, 1);
   long h = __ftl_glibc_bridge_entry(0);
   __FTL_GLIBC_BRIDGE(__cxa_atexit, h, 2, 0, 0);
   __FTL_GLIBC_BRIDGE(__cxa_atexit, h, 1, 0, 0);
@@ -218,4 +238,13 @@ long __ftl_glibc_bridge_fork(long sig) {
   if (sig != 17) return __builtin_syscall(__FTL_NR_clone, sig, 0, 0, 0, 0);
   long r = (int)__FTL_GLIBC_BRIDGE(fork, 0, 0, 0, 0);
   return r < 0 ? -(long)*(int*)__FTL_GLIBC_BRIDGE(__errno_location, 0, 0, 0, 0) : r;
+}
+void __ftl_glibc_bridge_fini(void) {
+  if (!__ftl_glibc_bridge_inited || __ftl_glibc_bridge_exiting) return;
+  __ftl_glibc_bridge_at_exit(1);
+  if (__ftl_glibc_bridge_key_made) {
+    long pkd = __ftl_glibc_bridge_call(0, (long)"pthread_key_delete", 0, 0, __ftl_glibc_bridge_slots.dlsym);
+    if (pkd) __ftl_glibc_bridge_call((long)__ftl_glibc_bridge_key, 0, 0, 0, pkd);
+    __ftl_glibc_bridge_key_made = 0;
+  }
 }

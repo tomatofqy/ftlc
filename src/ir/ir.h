@@ -528,6 +528,9 @@ struct Function {
     bool never_entered = false;
     bool weak_inline : 1 = false;
     bool no_popcnt : 1 = false;
+    bool external_import : 1 = false;
+    bool external_export : 1 = false;
+    bool c_linkage : 1 = false;
     bool exc_entry_clear = false;
     bool keeps_exc_flag = false;
     bool exc_always = false;
@@ -839,6 +842,8 @@ struct Global {
     bool tls = false;
     bool lazy_guard = false;
     bool readonly = false;
+    bool external_import = false;
+    bool external_export = false;
     struct Reloc {
         u32 offset;
         i32 string_index;
@@ -872,7 +877,16 @@ struct Module {
     FunctionSizes function_sizes;
     Vec<bool> string_used;
     Function* main = nullptr;
+    Function* init_fn = nullptr;
     i64 exc_flag = -1;
+    struct NativeDynInfo {
+        Vec<String> needed_libs;
+        Vec<String> rpaths;
+        String dynamic_linker;
+        bool disable_new_dtags = false;
+    };
+    NativeDynInfo native_dyn;
+    bool has_external_reg_ret = false;
     bool lazy_guards = false;
     bool global_uses_ready = false;
     bool avx2 = false;

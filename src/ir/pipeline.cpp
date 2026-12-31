@@ -1014,8 +1014,9 @@ void optimize(Module& m, int level, FunctionSink* sink) {
             scan.vector_insts.resize(kept);
         }
         bool inlined = inline_calls(m, true, &scan);
-        if (any_of(m.funcs, [](Function* f) { return f->reg_ret && f->naked_asm; })) {
-            for (Function* f : m.funcs) f->reg_ret &= f->naked_asm;
+        if (m.has_external_reg_ret
+            || any_of(m.funcs, [](Function* f) { return f->reg_ret && (f->naked_asm || f->external_export); })) {
+            for (Function* f : m.funcs) f->reg_ret &= (f->naked_asm || f->external_export);
             return_in_registers(m, false);
         }
         if (sink) sink->begin(m);

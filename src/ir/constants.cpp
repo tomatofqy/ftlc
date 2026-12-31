@@ -503,7 +503,8 @@ void fold_unwritten_globals(Module& m) {
         const auto& name = m.globals[g].name;
         if (name == "environ" || name == "__ftl_envp" || name == "__ftl_tls_info") written[g] = taken[g] = 1;
         if (glibc_bridge && name == "__ftl_glibc_bridge_dlsym") written[g] = taken[g] = 1;
-        if (m.globals[g].readonly) written[g] = 0;
+        if (m.globals[g].external_import || m.globals[g].external_export) written[g] = taken[g] = 1;
+        if (m.globals[g].readonly && !m.globals[g].external_import) written[g] = 0;
         if (m.globals[g].tls) taken[g] = 1;
     }
     m.address_taken_globals = std::move(taken);

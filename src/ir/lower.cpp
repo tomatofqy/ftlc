@@ -409,6 +409,13 @@ class Lowerer {
             gl.tls = g->tls;
             gl.lazy_guard = g->lazy_guard;
             gl.readonly = g->ro_image && !g->tls && !g->lazy_guard && !has_mutable(g->ty);
+            if (opts.export_extern_c && !g->undefined && !g->own_name && !g->tls && !g->lazy_guard && g->loc.line != 0
+                && !gl.name.empty() && !gl.name.starts_with("__") && !gl.name.starts_with(".")
+                && gl.name.find_first_of(":<>() ") == String::npos
+                && gl.name != "environ" && gl.name != "stdin" && gl.name != "stdout" && gl.name != "stderr"
+                && gl.name != "errno" && gl.name != "optarg" && gl.name != "optind" && gl.name != "opterr"
+                && gl.name != "optopt" && gl.name != "tzname" && gl.name != "timezone" && gl.name != "daylight")
+                gl.external_export = true;
             mod.lazy_guards |= g->lazy_guard;
             for (auto& r : g->crelocs()) {
                 if (r.target && r.target->weak_undef) [[unlikely]] {
@@ -529,11 +536,53 @@ class Lowerer {
             for (usize k = 0; k < mod.strings.size(); ++k)
                 if (mod.strings[k].capacity() >= Program::large_string && !mod.string_used[k])
                     String().swap(mod.strings[k]);
+        if (!opts.unit_mode && !undefined_vars.empty() && (opts.native_syms || opts.allow_unresolved_extern_c)) {
+            erase_if(undefined_vars, [&](const Pair<const Var*, Func*>& p) {
+                StringView vn = interner().name(p.first->name);
+                u64 sz = 0;
+                bool matched = false;
+                if (opts.native_syms) {
+                    if (auto it = opts.native_syms->find(String(vn)); it != opts.native_syms->end())
+                        matched = true, sz = it->second.second;
+                }
+                if (!matched && opts.allow_unresolved_extern_c && !p.first->own_name && !vn.empty()
+                    && !vn.starts_with("__ftl") && vn.find_first_of(":<>() ") == StringView::npos) {
+                    matched = true;
+                }
+                if (!matched) return false;
+                if (p.first->id >= 0 && usize(p.first->id) < mod.globals.size()) {
+                    Global& ng = mod.globals[usize(p.first->id)];
+                    ng.external_import = true;
+                    ng.size = max(ng.size, u32(sz));
+                    ng.zero = true;
+                    ng.data.clear();
+                }
+                return true;
+            });
+        }
         if (!opts.unit_mode && !undefined_vars.empty() && opts.link) report_undefined_vars(undefined_vars);
         UnorderedSet<const Func*> uncallable;
         if (!opts.unit_mode && !undefined.empty()) uncallable = never_taken(sh, mod, seen, undefined);
         for (auto [g, u] : undefined) {
             Function* irf = LowerShared::node_of(g).irf;
+            if (!opts.unit_mode && (opts.native_syms || opts.allow_unresolved_extern_c)
+                && irf->c_linkage) {
+                StringView cn = interner().name(g->name);
+                if (g->extern_c)
+                    if (usize p = cn.rfind("::"); p != StringView::npos) cn.remove_prefix(p + 2);
+                bool matched = (opts.native_syms && opts.native_syms->contains(String(cn)))
+                    || (opts.allow_unresolved_extern_c && !g->runtime && !cn.empty() && !cn.starts_with("__ftl")
+                        && cn.find_first_of(":<>() ") == StringView::npos);
+                if (matched) {
+                    irf->name = String(cn);
+                    irf->external_import = true;
+                    irf->undefined = false;
+                    irf->keeps_exc_flag = true;
+                    irf->exc_entry_clear = false;
+                    if (irf->reg_ret) mod.has_external_reg_ret = true;
+                    continue;
+                }
+            }
             if (!opts.unit_mode && uncallable.contains(g) && !elsewhere(irf)) {
                 trap_body(irf);
                 mod.funcs.push_back(irf);
@@ -571,6 +620,23 @@ class Lowerer {
                     }
                 }
         mod.main = prog.main ? LowerShared::node_of(prog.main).irf : nullptr;
+        for (Function* f : mod.funcs)
+            if (f->name == "__ftl_global_init") { mod.init_fn = f; break; }
+        if (opts.export_extern_c) {
+            for (const auto& ni : sh.node) {
+                Func* f = ni.f;
+                Function* irf = ni.irf;
+                if (!f || !irf || !f->body || f->runtime || (f->attrs & FnAttr::Internal) || f == prog.main
+                    || f->dispatcher || f->fp_thunk || !irf->c_linkage)
+                    continue;
+                StringView cn = interner().name(f->name);
+                if (f->extern_c)
+                    if (usize p = cn.rfind("::"); p != StringView::npos) cn.remove_prefix(p + 2);
+                if (cn.starts_with("__ftl") || cn.starts_with("__tu")) continue;
+                irf->name = String(cn);
+                irf->external_export = true;
+            }
+        }
         if (prog.exc_active) mod.exc_flag = prog.exc_active->id;
         mod.fn_ids = prog.fn_ids;
         mod.coroutines = prog.has_coroutines;
@@ -618,6 +684,7 @@ class Lowerer {
                     fm.fp_noproto = src.fp_noproto;
                     fm.fp_can_wide = src.fp_can_wide;
                     fm.is_weak_undef = src.is_weak_undef;
+                    fm.is_extern_c = src.is_extern_c;
                     fm.init_prio = src.init_prio;
                 } else {
                     fm.kind = LinkKind::Internal;
@@ -926,18 +993,22 @@ class Lowerer {
     Function* make_ir_function(Func* f) {
         Function* irf = arena().make<Function>();
         irf->name = String(interner().name(f->name));
+        irf->c_linkage = !prog_.cxx || f->extern_c || f->c_linkage != 0;
         irf->ret_ty = f->ty->base->is_aggregate() ? Ty::None : abi_ty(f->ty->base);
         irf->ret_bool = f->ty->base->kind == TypeKind::Bool;
         for (Type* p : f->ty->params) irf->params.push_back(abi_ty(p));
-        if (f->body && f->ty->base->is_aggregate() && !f->ty->params.empty()
+        bool sysv_ext = (!f->body && irf->c_linkage)
+            || (opts_.export_extern_c && f->body && irf->c_linkage && !f->runtime && !(f->attrs & FnAttr::Internal));
+        if ((f->body || sysv_ext) && f->ty->base->is_aggregate() && !f->ty->params.empty()
             && f->ty->params[0]->kind == TypeKind::Ptr) {
-            irf->reg_ret = target_is_x64 && (f->attrs & FnAttr::Naked) ? sysv_ret_pieces(f->ty->base, irf->ret_pieces)
-                                                                         : reg_ret_pieces(f->ty->base, irf->ret_pieces, 16);
+            irf->reg_ret = target_is_x64 && ((f->attrs & FnAttr::Naked) || sysv_ext)
+                ? sysv_ret_pieces(f->ty->base, irf->ret_pieces)
+                : reg_ret_pieces(f->ty->base, irf->ret_pieces, 16);
             if (!irf->reg_ret) irf->ret_pieces.clear();
             irf->ret_align = u8(std::min<u32>(f->ty->base->align, 16));
             irf->sret_size = f->ty->base->size;
         }
-        if (f->body && !f->va && !f->dispatcher && !f->runtime)
+        if (f->body && !f->va && !f->dispatcher && !f->runtime && !sysv_ext)
             for (usize i = f->hidden; i < f->ty->params.size(); ++i) {
                 Type* p = f->ty->params[i];
                 SmallVec<Function::RetPiece, 2> ps;

@@ -105,7 +105,11 @@ Program Parser::run() {
             prog_.roots.push_back(rt(f));
     if (stack_protector)
         for (const char* f : {"__ftl_ssp_init", "__stack_chk_fail"}) prog_.roots.push_back(rt(f));
-    if (glibc_bridge) prog_.roots.push_back(rt("__ftl_glibc_bridge_start"));
+    if (glibc_bridge) {
+        prog_.roots.push_back(rt("__ftl_glibc_bridge_start"));
+        prog_.roots.push_back(rt("__ftl_glibc_bridge_init"));
+        prog_.roots.push_back(rt("__ftl_glibc_bridge_fini"));
+    }
     drain_lazy();
     if (parse_setup.main_optional && cxx() && !tu_main_lines_)
         for (usize i = 0; i < poly_classes_.size(); ++i) {
@@ -280,8 +284,9 @@ Program Parser::run() {
     for (Func* f : prog_.funcs)
         if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
     if (!prog_.main && !tu_main_lines_ && !parse_setup.main_optional) fatal("no definition of 'main'");
-    if constexpr (target_has_host_names)
-        if (!prog_.main && global_init_ && !global_init_->body->list().empty()) prog_.roots.push_back(global_init_);
+    if constexpr (target_has_host_names || target_os_linux)
+        if (!prog_.main && global_init_ && !global_init_->body->list().empty() && !parse_setup.ir_unit_mode)
+            prog_.roots.push_back(global_init_);
     std::erase(prog_.globals, nullptr);
     prog_.vec_layout = hook(HookId::vec_layout);
     prog_.str_layout = hook(HookId::str_layout);
@@ -376,6 +381,8 @@ void Parser::build_ir_link_data() {
     auto is_backend_rt_sym = [](StringView n) -> bool {
         return n == "main" || n == "_start" || n == "__stack_chk_fail"
             || n == "__ftl_exit" || n == "__ftl_ssp_init" || n == "__ftl_glibc_bridge_start"
+            || n == "__ftl_glibc_bridge_init"
+            || n == "__ftl_glibc_bridge_fini"
             || n == "__ftl_glibc_bridge_thread_main" || n == "__ftl_thread_main"
             || n == "__ftl_sig_dispatch" || n == "__ftl_host_sigmask"
             || n == "__ftl_tls_fini" || n == "__ftl_pure_virtual"
@@ -577,6 +584,7 @@ void Parser::build_ir_link_data() {
             continue;
         }
         fi.link_sym = fn_link_sym(f);
+        fi.is_extern_c = !cxx() || f->extern_c || f->c_linkage != 0;
         if (sym_is_tu_local(fi.link_sym)) {
             fi.link_sym = "";
             fi.kind = 4; // Internal
