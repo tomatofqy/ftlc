@@ -1618,6 +1618,24 @@ template <class T> struct __ftl_owning_rev {
   using reverse_iterator = std::reverse_iterator<__ftl_contig_iter<T>>;
   using const_reverse_iterator = std::reverse_iterator<__ftl_contig_iter<const T>>;
 };
+struct __ftl_vec_bool_ref {
+  bool* __p;
+  constexpr __ftl_vec_bool_ref(bool& b) noexcept : __p(&b) {}
+  constexpr __ftl_vec_bool_ref(const __ftl_vec_bool_ref&) noexcept = default;
+  constexpr __ftl_vec_bool_ref& operator=(bool v) noexcept { *__p = v; return *this; }
+  constexpr __ftl_vec_bool_ref& operator=(const __ftl_vec_bool_ref& o) noexcept { *__p = *o.__p; return *this; }
+  constexpr operator bool() const noexcept { return *__p; }
+  constexpr void flip() noexcept { *__p = !*__p; }
+  friend constexpr void swap(__ftl_vec_bool_ref a, __ftl_vec_bool_ref b) noexcept {
+    bool t = *a.__p; *a.__p = *b.__p; *b.__p = t;
+  }
+  friend constexpr void swap(__ftl_vec_bool_ref a, bool& b) noexcept {
+    bool t = *a.__p; *a.__p = b; b = t;
+  }
+  friend constexpr void swap(bool& a, __ftl_vec_bool_ref b) noexcept {
+    bool t = a; a = *b.__p; *b.__p = t;
+  }
+};
 [[ftl::hooks(lib_owning_ops = __ftl_owning_ops)]];
 template <class T, class Self> struct __ftl_owning_ops {
   using __ftl_lazy_members = void;
@@ -1625,7 +1643,7 @@ template <class T, class Self> struct __ftl_owning_ops {
   using allocator_type = allocator<T>;
   using size_type = unsigned long;
   using difference_type = long;
-  using reference = T&;
+  using reference = conditional_t<is_same_v<T, bool>, __ftl_vec_bool_ref, T&>;
   using const_reference = conditional_t<is_same_v<T, bool>, bool, const T&>;
   using pointer = T*;
   using const_pointer = const T*;
@@ -1670,6 +1688,9 @@ template <class T> struct __ftl_vec_members {
   void push_back(T&&) requires (!is_same_v<T, bool>);
   void push_back(bool) requires is_same_v<T, bool>;
   static void swap(bool&, bool&) requires is_same_v<T, bool>;
+  static void swap(__ftl_vec_bool_ref a, __ftl_vec_bool_ref b) requires is_same_v<T, bool> {
+    bool t = *a.__p; *a.__p = *b.__p; *b.__p = t;
+  }
   T* __p;
   long __n, __cap;
   void flip() requires is_same_v<T, bool> {

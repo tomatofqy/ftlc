@@ -411,38 +411,74 @@ template <class S> void __ftl_cb_global(S& s) {
   if (s.__n) ((__ftl_cb*)s.__n)->op = &__ftl_cb_gptr<typename S::element_type>::run;
 }
 template <class T> class weak_ptr;
+class type_info;
+enum _Lock_policy { _S_single, _S_mutex, _S_atomic };
+struct _Sp_make_shared_tag {};
+template <_Lock_policy _Lp = _S_atomic> struct _Sp_counted_base {
+  long _M_use_count;
+  void (*__op)(__ftl_cb*, int);
+  void* __obj;
+  long _M_weak_count;
+  long _M_get_use_count() const noexcept { return (long)__builtin_ftl_asm(11 | 8 << 8, 0, &_M_use_count __FTL_ORDER(0)); }
+  void _M_dispose() noexcept { __op((__ftl_cb*)this, 0); }
+  void _M_destroy() noexcept { __op((__ftl_cb*)this, 1); }
+  void* _M_get_deleter(const type_info&) noexcept { return __obj; }
+};
+template <class _Ptr, _Lock_policy _Lp = _S_atomic> struct _Sp_counted_ptr : _Sp_counted_base<_Lp> {
+  _Ptr _M_ptr;
+};
+template <_Lock_policy _Lp = _S_atomic> struct __shared_count {
+  _Sp_counted_base<_Lp>* _M_pi;
+  __shared_count() noexcept : _M_pi(nullptr) {}
+  explicit __shared_count(long* n) noexcept : _M_pi((_Sp_counted_base<_Lp>*)n) {}
+};
+template <class T, _Lock_policy _Lp = _S_atomic> class __shared_ptr {
+ public:
+  using element_type = remove_extent_t<T>;
+  union {
+    element_type* __p;
+    element_type* _M_ptr;
+  };
+  union {
+    long* __n;
+    __shared_count<_Lp> _M_refcount;
+  };
+  __shared_ptr() noexcept : __p(nullptr), __n(nullptr) {}
+  __shared_ptr(element_type* p, long* n) noexcept : __p(p), __n(n) {}
+};
 template <class Y, class T> concept __ftl_sp_ptr_ok = (is_array_v<T> && is_convertible_v<Y (*)[], remove_extent_t<T> (*)[]>)
                                                       || (!is_array_v<T> && is_convertible_v<Y*, T*>);
 template <class U, class T> concept __ftl_sp_compat = is_convertible_v<U*, T*>
     || (is_bounded_array_v<U> && is_unbounded_array_v<T> && is_convertible_v<remove_extent_t<U> (*)[], remove_extent_t<T> (*)[]>);
 template <class T>
-class shared_ptr {
+class shared_ptr : public __shared_ptr<T, _S_atomic> {
   using __ftl_lazy_members = void;
   using __ftl_relocatable = void;
+  using __base = __shared_ptr<T, _S_atomic>;
  public:
   using element_type = remove_extent_t<T>;
   using weak_type = weak_ptr<T>;
-  element_type* __p;
-  long* __n;
-  shared_ptr() noexcept : __p(nullptr), __n(nullptr) {}
-  shared_ptr(decltype(nullptr)) noexcept : __p(nullptr), __n(nullptr) {}
-  template <class = void> explicit shared_ptr(element_type* q) requires(!is_array_v<T>) : __p(q), __n(nullptr) {
+  using __base::__p;
+  using __base::__n;
+  shared_ptr() noexcept : __base(nullptr, nullptr) {}
+  shared_ptr(decltype(nullptr)) noexcept : __base(nullptr, nullptr) {}
+  template <class = void> explicit shared_ptr(element_type* q) requires(!is_array_v<T>) : __base(q, nullptr) {
     __n = __ftl_cb_own<T>((void*)q);
     __adopt();
   }
-  template <class Y> requires __ftl_sp_ptr_ok<Y, T> explicit shared_ptr(Y* q) : __p(q), __n(nullptr) {
+  template <class Y> requires __ftl_sp_ptr_ok<Y, T> explicit shared_ptr(Y* q) : __base(q, nullptr) {
     __n = __ftl_cb_own<conditional_t<is_array_v<T>, Y[], Y>>((void*)q);
     __adopt(q);
   }
-  template <class Y, class D> requires __ftl_sp_ptr_ok<Y, T> shared_ptr(Y* q, D d) : __p(q), __n(nullptr) {
+  template <class Y, class D> requires __ftl_sp_ptr_ok<Y, T> shared_ptr(Y* q, D d) : __base(q, nullptr) {
     __n = __ftl_cb_del_own<D>(q, d);
     __adopt(q);
   }
-  template <class Y, class D, class A> requires __ftl_sp_ptr_ok<Y, T> shared_ptr(Y* q, D d, A a) : __p(q), __n(nullptr) {
+  template <class Y, class D, class A> requires __ftl_sp_ptr_ok<Y, T> shared_ptr(Y* q, D d, A a) : __base(q, nullptr) {
     __own(q, d, a);
     __adopt(q);
   }
-  template <class D, class A> shared_ptr(decltype(nullptr), D d, A a) : __p(nullptr), __n(nullptr) { __own((decltype(nullptr)*)nullptr, d, a); }
+  template <class D, class A> shared_ptr(decltype(nullptr), D d, A a) : __base(nullptr, nullptr) { __own((decltype(nullptr)*)nullptr, d, a); }
   template <class Y, class D, class A> void __own(Y* q, D& d, A& a) {
     using B = __ftl_cb_dela<Y, D, A>;
     typename __ftl_rebind_of<A, B>::type ra(a);
@@ -459,7 +495,7 @@ class shared_ptr {
     __n = &b->h.n;
   }
   template <class U, class D> requires(!is_same_v<D, default_delete<U>> && __ftl_sp_compat<U, T> && is_convertible_v<typename unique_ptr<U, D>::pointer, element_type*>)
-  shared_ptr(unique_ptr<U, D>&& o) : __p(nullptr), __n(nullptr) {
+  shared_ptr(unique_ptr<U, D>&& o) : __base(nullptr, nullptr) {
     if (o.__p) {
       auto q = o.__p;
       if constexpr (is_reference_v<D>) {
@@ -473,15 +509,15 @@ class shared_ptr {
       __adopt(q);
     }
   }
-  template <class D> shared_ptr(decltype(nullptr), D d) : __p(nullptr), __n(nullptr) {
+  template <class D> shared_ptr(decltype(nullptr), D d) : __base(nullptr, nullptr) {
     __n = __ftl_cb_del_own<D>((decltype(nullptr)*)nullptr, d);
   }
-  template <class U> shared_ptr(const shared_ptr<U>& o, element_type* q) noexcept : __p(q), __n(o.__n) { if (__n) __ftl_cb_inc(__n); }
-  template <class U> shared_ptr(shared_ptr<U>&& o, element_type* q) noexcept : __p(q), __n(o.__n) {
+  template <class U> shared_ptr(const shared_ptr<U>& o, element_type* q) noexcept : __base(q, o.__n) { if (__n) __ftl_cb_inc(__n); }
+  template <class U> shared_ptr(shared_ptr<U>&& o, element_type* q) noexcept : __base(q, o.__n) {
     o.__p = nullptr;
     o.__n = nullptr;
   }
-  template <class U> requires __ftl_sp_compat<U, T> explicit shared_ptr(const weak_ptr<U>& w) : __p(w.__p), __n(w.__n) {
+  template <class U> requires __ftl_sp_compat<U, T> explicit shared_ptr(const weak_ptr<U>& w) : __base(w.__p, w.__n) {
     if (!__n || !__ftl_cb_inc_nz(__n)) __ftl_throw_bad_weak_ptr();
   }
   void __adopt() { __adopt(__p); }
@@ -491,19 +527,19 @@ class shared_ptr {
       if (q) ((__ftl_esft_base*)(const X*)q)->__link(__n, (void*)(const X*)q);
     }
   }
-  shared_ptr(const shared_ptr& o) noexcept : __p(o.__p), __n(o.__n) { if (__n) __ftl_cb_inc(__n); }
-  shared_ptr(shared_ptr&& o) noexcept : __p(o.__p), __n(o.__n) {
+  shared_ptr(const shared_ptr& o) noexcept : __base(o.__p, o.__n) { if (__n) __ftl_cb_inc(__n); }
+  shared_ptr(shared_ptr&& o) noexcept : __base(o.__p, o.__n) {
     o.__p = nullptr;
     o.__n = nullptr;
   }
   template <class U> requires __ftl_sp_compat<U, T>
-  shared_ptr(const shared_ptr<U>& o) noexcept : __p(o.__p), __n(o.__n) { if (__n) __ftl_cb_inc(__n); }
-  template <class U> requires __ftl_sp_compat<U, T> shared_ptr(shared_ptr<U>&& o) noexcept : __p(o.__p), __n(o.__n) {
+  shared_ptr(const shared_ptr<U>& o) noexcept : __base(o.__p, o.__n) { if (__n) __ftl_cb_inc(__n); }
+  template <class U> requires __ftl_sp_compat<U, T> shared_ptr(shared_ptr<U>&& o) noexcept : __base(o.__p, o.__n) {
     o.__p = nullptr;
     o.__n = nullptr;
   }
   template <class U> requires(!is_array_v<T> && is_convertible_v<U*, element_type*>)
-  shared_ptr(unique_ptr<U>&& o) : __p(nullptr), __n(nullptr) {
+  shared_ptr(unique_ptr<U>&& o) : __base(nullptr, nullptr) {
     if (U* q = o.get()) {
       default_delete<U> d;
       __n = __ftl_cb_del_new<default_delete<U>>(q, d);
@@ -512,7 +548,7 @@ class shared_ptr {
     }
   }
   template <class U> requires __ftl_sp_compat<U[], T>
-  shared_ptr(unique_ptr<U[]>&& o) : __p(o.__p), __n(nullptr) {
+  shared_ptr(unique_ptr<U[]>&& o) : __base(o.__p, nullptr) {
     default_delete<U[]> d;
     if (o.__p) __n = __ftl_cb_del_new<default_delete<U[]>>(o.__p, d), o.__p = nullptr;
   }
@@ -714,6 +750,33 @@ template <class T> strong_ordering operator<=>(const shared_ptr<T>& a, decltype(
 template <class T> void swap(shared_ptr<T>& a, shared_ptr<T>& b) { a.swap(b); }
 template <class C, class Tr, class T>
 basic_ostream<C, Tr>& operator<<(basic_ostream<C, Tr>& os, const shared_ptr<T>& p) { return os << p.get(); }
+template <class T> struct auto_ptr_ref {
+  T* __p;
+  explicit auto_ptr_ref(T* p) noexcept : __p(p) {}
+};
+template <class T> class auto_ptr {
+  T* __p;
+ public:
+  using element_type = T;
+  explicit auto_ptr(T* p = nullptr) noexcept : __p(p) {}
+  auto_ptr(auto_ptr& o) noexcept : __p(o.release()) {}
+  template <class U> auto_ptr(auto_ptr<U>& o) noexcept : __p(o.release()) {}
+  auto_ptr(auto_ptr_ref<T> r) noexcept : __p(r.__p) {}
+  ~auto_ptr() { delete __p; }
+  auto_ptr& operator=(auto_ptr& o) noexcept { reset(o.release()); return *this; }
+  template <class U> auto_ptr& operator=(auto_ptr<U>& o) noexcept { reset(o.release()); return *this; }
+  auto_ptr& operator=(auto_ptr_ref<T> r) noexcept {
+    if (r.__p != __p) { delete __p; __p = r.__p; }
+    return *this;
+  }
+  T& operator*() const noexcept { return *__p; }
+  T* operator->() const noexcept { return __p; }
+  T* get() const noexcept { return __p; }
+  T* release() noexcept { T* t = __p; __p = nullptr; return t; }
+  void reset(T* p = nullptr) noexcept { if (p != __p) { delete __p; __p = p; } }
+  template <class U> operator auto_ptr_ref<U>() noexcept { return auto_ptr_ref<U>(release()); }
+  template <class U> operator auto_ptr<U>() noexcept { return auto_ptr<U>(release()); }
+};
 template <class C, class Tr, class P>
 requires(__ftl_is_uptr<P> && requires(basic_ostream<C, Tr>& os, const P& p) { os << p.get(); })
 basic_ostream<C, Tr>& operator<<(basic_ostream<C, Tr>& os, const P& p) { return os << p.get(); }

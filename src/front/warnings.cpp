@@ -201,10 +201,29 @@ bool Parser::falls_through(const Stmt* s) const {
                 if (stops(l[i]) || !falls_through(l[i])) return false;
             return true;
         }
-        case StmtKind::If:
+        case StmtKind::If: {
             if (may_not_return(s->expr)) return false;
-            if (s->expr && s->expr->kind == ExprKind::Int) return falls_through(s->expr->ival ? s->body : s->els);
+            auto eval_const = [](auto& self, const Expr* e, bool& val) -> bool {
+                while (e) {
+                    if (e->kind == ExprKind::Cast) e = e->a;
+                    else if (e->kind == ExprKind::Call && e->fn && !e->args().empty()
+                             && (interner().name(e->fn->name) == "__builtin_expect"
+                                 || interner().name(e->fn->name) == "__builtin_expect_with_probability"))
+                        e = e->args()[0];
+                    else break;
+                }
+                if (!e) return false;
+                if (e->kind == ExprKind::Int) { val = e->ival != 0; return true; }
+                if (e->kind == ExprKind::LogNot) {
+                    bool inner = false;
+                    if (self(self, e->a, inner)) { val = !inner; return true; }
+                }
+                return false;
+            };
+            bool cval = false;
+            if (s->expr && eval_const(eval_const, s->expr, cval)) return falls_through(cval ? s->body : s->els);
             return !s->els || falls_through(s->body) || falls_through(s->els);
+        }
         case StmtKind::While:
         case StmtKind::For:
             if (s->init && !falls_through(s->init)) return false;

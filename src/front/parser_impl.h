@@ -223,8 +223,8 @@ struct TemplateDecl {
         usize n = params.back().is_pack ? to->params.size() : min(to->params.size(), params.size());
         for (usize j = 0; j < n; ++j) {
             const TParamDef& p = params[min(j, params.size() - 1)];
-            if (!p.is_type != (!to->params[j].is_type && !to->params[j].is_template)) return false;
-            if (p.is_pack && p.is_type && p.is_template != to->params[j].is_template) return false;
+            if ((!p.is_type && !p.is_template) != (!to->params[j].is_type && !to->params[j].is_template)) return false;
+            if ((!p.is_pack || p.is_type) && p.is_template != to->params[j].is_template) return false;
         }
         return true;
     }
@@ -260,6 +260,7 @@ class LazyStringMap {
     }
 };
 struct TemplateDef : TemplateDecl {
+    usize signature_end = 0;
     Vec<u32> also_at;
     usize view_unit = 0;
     bool view_ok = false;
@@ -1922,6 +1923,7 @@ class Parser : TokenCursor, ParseState, SoftState {
         bool crtp_done = false;
     };
     Vec<DeferredStaticInit> deferred_static_inits_;
+    UnorderedSet<Func*> nonconstexpr_library_templates_;
     Vec<StructDef*> basing_;
     StructDef* defining_argument(const StructDef* sd) const;
     void flush_static_inits(StructDef* owner);
@@ -1956,7 +1958,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Type* tt_marker(TemplateDef* t);
     void declare_pack_elem(u32 sym, Type* el);
     bool signature_may_fail(TemplateDef* td, const Vec<TArg>* args = nullptr);
-    bool alias_may_fail(u32 sym, u32 ns, int depth, const Type* owner = nullptr);
+    bool alias_may_fail(u32 sym, u32 ns, int depth, const Type* owner = nullptr, bool qualified = false);
     bool alias_body_may_fail(const TemplateDef* a, u32 sym, int depth);
     u32 qualifier_ns(usize k, u32 ns) const;
     const Type* qualifier_class(usize k, u32 ns, const Type* owner) const;
@@ -2546,6 +2548,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     [[gnu::noinline]] void spec_back(SpecAside& s) {
         spec_pending_ = true, spec_td_ = s.td, spec_tds_ = std::move(s.tds), spec_args_ = std::move(s.args);
     }
+    Func* deduce_explicit_member_inst(const Vec<TemplateDef*>& mts, const Vec<TArg>& given, const Vec<Type*>& pts);
     void specialization();
     void skip_statement();
     void skip_discarded();

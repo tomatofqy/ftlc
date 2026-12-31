@@ -646,7 +646,7 @@ template <class _Fp, class _Vp, class... _Vs> decltype(auto) __ftl_visitn(_Fp&& 
     }, static_cast<_Vs&&>(vs)...);
   }, static_cast<_Vp&&>(v));
 }
-//@section typeinfo typeindex any functional cxxabi.h
+//@section typeinfo typeindex any functional memory cxxabi.h
 class type_info {
  public:
   const char* __n;

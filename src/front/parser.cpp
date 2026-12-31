@@ -117,6 +117,25 @@ Program Parser::run() {
         }
     define_decl_only_instances();
     program_end_ = true;
+    if (unit_langs_) {
+        for (const auto& previous : tu_prev_tags_) {
+            Type* type = previous.second.t;
+            if (!type->is_struct() || !type->sd->name || !type->sd->ns || type->sd->outer || type->sd->tmpl
+                || previous.second.pos == SIZE_MAX)
+                continue;
+            u32 name = type->sd->name;
+            if (name >= table_.size()) table_.resize(name + 64);
+            auto& entries = table_[name];
+            if (any_of(entries, [&](const Entry& entry) {
+                    return entry.depth == 0 && entry.ns == type->sd->ns;
+                }))
+                continue;
+            entries.push_back({EntryKind::Type, 0, type, 0, false, type->sd->ns});
+            entries.back().seq = seq_at(previous.second.pos);
+            scopes_[0].push_back(name);
+            forget_lookup(name);
+        }
+    }
     f64 fv;
     for (auto [init, g, loc, name, instance] : constexpr_dyn_)
         if (i64 v; (!instance || g->referenced)
@@ -278,6 +297,64 @@ Program Parser::run() {
 
 void Parser::build_ir_link_data() {
     auto& d = *prog_.ir_link;
+    // Fixed-point: lazily parsed virtual overrides (e.g. factory CreateTest() returning `new Derived`)
+    // can mark new polymorphic classes as having objects (`has_objects = true`). Materialize them
+    // before classifying functions and emitting polymorphic vtable overrides!
+    UnorderedSet<Func*> visited_vimpls;
+    for (;;) {
+        usize prev_poly = poly_classes_.size();
+        usize prev_concrete = 0;
+        bool any_new = false;
+        for (usize pci = 0; pci < poly_classes_.size(); ++pci) {
+            Type* c = poly_classes_[pci];
+            if (!c->sd->has_objects) continue;
+            ++prev_concrete;
+            Vec<Type*> hier{c};
+            auto walk_h = [&](auto& self, Type* cur) -> void {
+                for (const BaseSpec& b : cur->sd->bases)
+                    if (b.ty && b.ty->is_struct() && !contains(hier, b.ty)) {
+                        hier.push_back(b.ty);
+                        self(self, b.ty);
+                    }
+                for (const VBase& v : cur->sd->vbases)
+                    if (v.ty && v.ty->is_struct() && !contains(hier, v.ty)) {
+                        hier.push_back(v.ty);
+                        self(self, v.ty);
+                    }
+            };
+            walk_h(walk_h, c);
+            for (Type* b : hier)
+                for (Func* vf : b->sd->vtable) {
+                    if (!vf || !vf->cls) continue;
+                    Func* impl = final_overrider(c, vf);
+                    if (impl && !impl->is_pure && !impl->body && visited_vimpls.insert(impl).second) {
+                        use(impl);
+                        any_new = true;
+                    }
+                }
+        }
+        for (auto& [k, fs] : addr_taken_)
+            for (Func* f : fs)
+                if (f && !f->body && f->lazy && visited_vimpls.insert(f).second) {
+                    use(f);
+                    any_new = true;
+                }
+        for (Func* f : func_by_id_)
+            if (f && !f->body && f->lazy && visited_vimpls.insert(f).second) {
+                use(f);
+                any_new = true;
+            }
+        for (Func* f : d.explicit_exports)
+            if (f && !f->body && !f->is_pure && visited_vimpls.insert(f).second) {
+                use(f);
+                any_new = true;
+            }
+        drain_lazy();
+        usize cur_concrete = 0;
+        for (Type* c : poly_classes_)
+            if (c->sd->has_objects) ++cur_concrete;
+        if (!any_new && cur_concrete == prev_concrete && poly_classes_.size() == prev_poly) break;
+    }
     // Detect exotic constructs not yet supported in FTLC-IR1 -> safe fallback to source-merge.
     if (prog_.has_coroutines) { d.fallback_reason = "coroutines"; return; }
     if (!prog_.asm_refs.empty() || !prog_.asm_defs.empty() || !prog_.asm_undefs.empty()) {
@@ -326,130 +403,146 @@ void Parser::build_ir_link_data() {
         return s;
     };
 
+    auto sym_is_tu_local = [](StringView s) -> bool {
+        return s.find("__lambda") != StringView::npos
+            || s.find("(anonymous") != StringView::npos
+            || s.find("::(") != StringView::npos
+            || s.starts_with("__thunk<");
+    };
+
+    UnorderedSet<const Func*> helper_set;
+    for (const auto& [sym, hf] : array_helpers_) helper_set.insert(hf);
+
     auto fn_is_internal = [&](const Func* f) -> bool {
-        if (f == global_init_ || f == tls_lazy_ || f == statics_main_) return true;
+        if (f == global_init_ || f == tls_lazy_ || f == statics_main_ || f->fp_thunk) return true;
         if (f->attrs & FnAttr::Internal) return true;
         if (f->cls && (f->cls->sd->local_class || ns_is_internal(f->cls->sd->ns))) return true;
         if (ns_is_internal(f->ns)) return true;
+        StringView nm = interner().name(f->name);
+        if (sym_is_tu_local(nm)) return true;
+        if (!f->user_def && !f->loc.line && !f->cls && f->body && !f->runtime && !helper_set.contains(f)) return true;
         return false;
     };
 
-    // 1. Classify all functions.
+    // 1. Classify all functions & dispatchers.
     UnorderedSet<const Func*> disp_set;
-    for (const auto& [key, rec] : fp_dispatchers_) {
-        disp_set.insert(rec.fn);
-        auto& fi = d.func_info[rec.fn];
-        fi.link_sym = key;
-        fi.kind = 7; // Dispatcher
-        fi.disp_kind = rec.wrapper ? 2 : 1; // FpWrap / FpPtr
-        fi.disp_key = rec.wrapper ? wrap_key(rec.fty) : sig_key(rec.fty);
-        if (rec.wrapper) {
-            Type plain = *rec.fty;
-            plain.fn_const = false;
-            plain.mref = 0;
-            fi.aux_key = sig_key(&plain);
+    auto register_dispatchers = [&] {
+        for (const auto& [key, rec] : fp_dispatchers_) {
+            disp_set.insert(rec.fn);
+            auto& fi = d.func_info[rec.fn];
+            fi.link_sym = key;
+            fi.kind = 7; // Dispatcher
+            fi.disp_kind = rec.wrapper ? 2 : 1; // FpWrap / FpPtr
+            fi.disp_key = rec.wrapper ? wrap_key(rec.fty) : sig_key(rec.fty);
+            if (rec.wrapper) {
+                Type plain = *rec.fty;
+                plain.fn_const = false;
+                plain.mref = 0;
+                fi.aux_key = sig_key(&plain);
+            }
+            fi.fp_noproto = rec.noproto;
+            fi.fp_can_wide = !rec.wrapper && !rec.noproto && !rec.fty->variadic && fp_words(rec.fty);
         }
-        fi.fp_noproto = rec.noproto;
-        fi.fp_can_wide = !rec.wrapper && !rec.noproto && !rec.fty->variadic && fp_words(rec.fty);
-    }
-    for (int sse = 0; sse < 2; ++sse) {
-        if (!fp_wide_[sse]) continue;
-        disp_set.insert(fp_wide_[sse]);
-        auto& fi = d.func_info[fp_wide_[sse]];
-        fi.link_sym = sse ? "__ftl_fp_wide_f" : "__ftl_fp_wide_i";
-        fi.kind = 7; // Dispatcher
-        fi.disp_kind = 8; // FpWide
-        fi.disp_key = sse ? "f" : "i";
-    }
-    for (auto& [t, f] : dsize_funcs_) {
-        disp_set.insert(f);
-        auto& fi = d.func_info[f];
-        String tk = type_key(t);
-        fi.link_sym = "__ftl_dsize$" + tk;
-        fi.kind = 7;
-        fi.disp_kind = 9; // DynSize
-        fi.disp_key = tk;
-        fi.cid_offset = t->size;
-    }
-    for (auto& [t, f] : ddel_funcs_) {
-        disp_set.insert(f);
-        auto& fi = d.func_info[f];
-        String tk = type_key(t);
-        fi.link_sym = "__ftl_ddel$" + tk;
-        fi.kind = 7;
-        fi.disp_kind = 10; // DynDel
-        fi.disp_key = tk;
-    }
-    for (auto& [t, f] : mdel_funcs_) {
-        disp_set.insert(f);
-        auto& fi = d.func_info[f];
-        String tk = type_key(t);
-        fi.link_sym = "__ftl_mdel$" + tk;
-        fi.kind = 7;
-        fi.disp_kind = 11; // MemDel
-        fi.disp_key = tk;
-        fi.cid_offset = t->align;
-    }
-    for (Func* vf : dispatch_order_) {
-        Func* df = dispatchers_[vf];
-        if (!df) continue;
-        disp_set.insert(df);
-        auto& fi = d.func_info[df];
-        String vkey = type_key(vf->cls) + "::" + fn_link_sym(vf);
-        fi.link_sym = "__ftl_vcall$" + vkey;
-        fi.kind = 7; // Dispatcher
-        fi.disp_kind = 3; // Virtual
-        fi.disp_key = vkey;
-        fi.aux_key = type_key(vf->cls);
-        fi.cid_offset = vf->cls->sd->cid_offset;
-        fi.self_param = u8(vf->hidden ? vf->hidden - 1 : 0);
-        fi.is_pure = vf->is_pure;
-        fi.default_fn = vf->is_pure ? nullptr : vf;
-    }
-    for (const DynamicCastOffset& dc : dynamic_cast_offsets_) {
-        disp_set.insert(dc.f);
-        auto& fi = d.func_info[dc.f];
-        String fk = type_key(dc.from), tk = dc.target ? type_key(dc.target) : String();
-        fi.link_sym = "__ftl_dcoff$" + fk + "->" + tk;
-        fi.kind = 7; // Dispatcher
-        fi.disp_kind = 4; // DynCast
-        fi.disp_key = fk;
-        fi.aux_key = tk;
-    }
-    if (dyn_typeid_) {
-        disp_set.insert(dyn_typeid_);
-        auto& fi = d.func_info[dyn_typeid_];
-        fi.link_sym = "__ftl_dyn_typeid";
-        fi.kind = 7;
-        fi.disp_kind = 5; // DynTypeid
-        fi.disp_key = "__ftl_dyn_typeid";
-    }
-    if (exc_isa_) {
-        disp_set.insert(exc_isa_);
-        auto& fi = d.func_info[exc_isa_];
-        fi.link_sym = "__ftl_exc_isa";
-        fi.kind = 7;
-        fi.disp_kind = 6; // ExcIsa
-        fi.disp_key = "__ftl_exc_isa";
-    }
-    if (exc_free_) {
-        disp_set.insert(exc_free_);
-        auto& fi = d.func_info[exc_free_];
-        fi.link_sym = "__ftl_exc_free";
-        fi.kind = 7;
-        fi.disp_kind = 7; // ExcFree
-        fi.disp_key = "__ftl_exc_free";
-    }
-    if (exc_end_) {
-        auto& fi = d.func_info[exc_end_];
-        fi.link_sym = "__ftl_exc_end";
-        fi.kind = 2; // Comdat
-    }
-    if (throw_point_) {
-        auto& fi = d.func_info[throw_point_];
-        fi.link_sym = "__ftl_throw_point";
-        fi.kind = 2; // Comdat
-    }
+        for (int sse = 0; sse < 2; ++sse) {
+            if (!fp_wide_[sse]) continue;
+            disp_set.insert(fp_wide_[sse]);
+            auto& fi = d.func_info[fp_wide_[sse]];
+            fi.link_sym = sse ? "__ftl_fp_wide_f" : "__ftl_fp_wide_i";
+            fi.kind = 7; // Dispatcher
+            fi.disp_kind = 8; // FpWide
+            fi.disp_key = sse ? "f" : "i";
+        }
+        for (auto& [t, f] : dsize_funcs_) {
+            disp_set.insert(f);
+            auto& fi = d.func_info[f];
+            String tk = type_key(t);
+            fi.link_sym = "__ftl_dsize$" + tk;
+            fi.kind = 7;
+            fi.disp_kind = 9; // DynSize
+            fi.disp_key = tk;
+            fi.cid_offset = t->size;
+        }
+        for (auto& [t, f] : ddel_funcs_) {
+            disp_set.insert(f);
+            auto& fi = d.func_info[f];
+            String tk = type_key(t);
+            fi.link_sym = "__ftl_ddel$" + tk;
+            fi.kind = 7;
+            fi.disp_kind = 10; // DynDel
+            fi.disp_key = tk;
+        }
+        for (auto& [t, f] : mdel_funcs_) {
+            disp_set.insert(f);
+            auto& fi = d.func_info[f];
+            String tk = type_key(t);
+            fi.link_sym = "__ftl_mdel$" + tk;
+            fi.kind = 7;
+            fi.disp_kind = 11; // MemDel
+            fi.disp_key = tk;
+            fi.cid_offset = t->align;
+        }
+        for (Func* vf : dispatch_order_) {
+            Func* df = dispatchers_[vf];
+            if (!df) continue;
+            disp_set.insert(df);
+            auto& fi = d.func_info[df];
+            String vkey = type_key(vf->cls) + "::" + fn_link_sym(vf);
+            fi.link_sym = "__ftl_vcall$" + vkey;
+            fi.kind = 7; // Dispatcher
+            fi.disp_kind = 3; // Virtual
+            fi.disp_key = vkey;
+            fi.aux_key = type_key(vf->cls);
+            fi.cid_offset = vf->cls->sd->cid_offset;
+            fi.self_param = u8(vf->hidden ? vf->hidden - 1 : 0);
+            fi.is_pure = vf->is_pure;
+            fi.default_fn = vf->is_pure ? nullptr : vf;
+        }
+        for (const DynamicCastOffset& dc : dynamic_cast_offsets_) {
+            disp_set.insert(dc.f);
+            auto& fi = d.func_info[dc.f];
+            String fk = type_key(dc.from), tk = dc.target ? type_key(dc.target) : String();
+            fi.link_sym = "__ftl_dcoff$" + fk + "->" + tk;
+            fi.kind = 7; // Dispatcher
+            fi.disp_kind = 4; // DynCast
+            fi.disp_key = fk;
+            fi.aux_key = tk;
+        }
+        if (dyn_typeid_) {
+            disp_set.insert(dyn_typeid_);
+            auto& fi = d.func_info[dyn_typeid_];
+            fi.link_sym = "__ftl_dyn_typeid";
+            fi.kind = 7;
+            fi.disp_kind = 5; // DynTypeid
+            fi.disp_key = "__ftl_dyn_typeid";
+        }
+        if (exc_isa_) {
+            disp_set.insert(exc_isa_);
+            auto& fi = d.func_info[exc_isa_];
+            fi.link_sym = "__ftl_exc_isa";
+            fi.kind = 7;
+            fi.disp_kind = 6; // ExcIsa
+            fi.disp_key = "__ftl_exc_isa";
+        }
+        if (exc_free_) {
+            disp_set.insert(exc_free_);
+            auto& fi = d.func_info[exc_free_];
+            fi.link_sym = "__ftl_exc_free";
+            fi.kind = 7;
+            fi.disp_kind = 7; // ExcFree
+            fi.disp_key = "__ftl_exc_free";
+        }
+        if (exc_end_) {
+            auto& fi = d.func_info[exc_end_];
+            fi.link_sym = "__ftl_exc_end";
+            fi.kind = 2; // Comdat
+        }
+        if (throw_point_) {
+            auto& fi = d.func_info[throw_point_];
+            fi.link_sym = "__ftl_throw_point";
+            fi.kind = 2; // Comdat
+        }
+    };
+    register_dispatchers();
 
     for (Func* f : prog_.funcs) {
         if (disp_set.contains(f) || d.func_info.contains(f)) continue;
@@ -484,13 +577,19 @@ void Parser::build_ir_link_data() {
             continue;
         }
         fi.link_sym = fn_link_sym(f);
+        if (sym_is_tu_local(fi.link_sym)) {
+            fi.link_sym = "";
+            fi.kind = 4; // Internal
+            continue;
+        }
         if (!f->body) {
             fi.kind = (f->attrs & FnAttr::Weak) ? 6 : 5; // WeakUndef / ExternDecl
             fi.is_weak_undef = (f->attrs & FnAttr::Weak) != 0;
         } else if (f->attrs & FnAttr::Weak) {
             fi.kind = 1; // Weak
-        } else if (f->declared_inline || f->in_class || f->tmpl_inst || f->inline_out_of_class
-                   || f->inline_friend || f->defaulted || f->implicit || f->constexpr_kind >= 2) {
+        } else if (f->declared_inline || f->in_class || f->tmpl_inst || f->inst_of || f->inline_out_of_class
+                   || f->inline_friend || f->defaulted || f->implicit || f->constexpr_kind >= 2
+                   || helper_set.contains(f)) {
             fi.kind = 2; // Comdat
         } else {
             fi.kind = 0; // Strong
@@ -531,10 +630,15 @@ void Parser::build_ir_link_data() {
     for (const Var* g : prog_.globals) {
         if (!g) continue;
         StringView gn = interner().name(g->name);
+        if (auto git = d.global_info.find(g); git != d.global_info.end() && git->second.kind != 4
+            && sym_is_tu_local(git->second.link_sym)) {
+            git->second.link_sym = "";
+            git->second.kind = 4;
+        }
         if (!d.global_info.contains(g)) {
             if (gn == "__ftl_exc_active" || gn == "__ftl_exc_obj" || gn == "__ftl_exc_type"
                 || gn == "__ftl_exc_hobj" || gn == "__ftl_exc_htype" || gn == "__ftl_exc_parked"
-                || gn == "__ftl_vb_sub" || gn == "__ftl_static_seq"
+                || gn == "__ftl_vb_sub"
                 || gn == "errno" || gn == "stdin" || gn == "stdout" || gn == "stderr"
                 || gn.starts_with("__ftl_typeid<") || gn.starts_with("__start_") || gn.starts_with("__stop_")) {
                 note_global_link(g, String(gn), (gn.starts_with("__start_") || gn.starts_with("__stop_")) ? 5 : 2);
@@ -545,14 +649,7 @@ void Parser::build_ir_link_data() {
         if (auto sit = sec_of.find(g); sit != sec_of.end()) d.global_info[g].section_name = sit->second;
     }
 
-    // 4. Function-pointer entries.
-    for (usize k = 0; k < func_by_id_.size(); ++k) {
-        Func* f = same_entity(func_by_id_[k]);
-        i64 lid = first_func_id + i64(k);
-        Type* vt = visible_func_type(f);
-        bool can_w = !vt->variadic && (!f->cls || f->is_static) && !(f->ty->noproto && !f->body) && fp_words(vt);
-        d.fp_entries.push_back({sig_key(vt), f, lid, (f->attrs & FnAttr::Weak) != 0, can_w});
-    }
+    // 4. (fp_entries populated after drain_lazy() below so all addr_taken_ & mfp_bases_ are included.)
 
     // 5. Polymorphic classes metadata (for cross-TU virtual dispatch, dynamic_cast, typeid, dsize/ddel/mdel).
     static const u32 sym_op_del = interner().intern("operator delete");
@@ -745,6 +842,39 @@ void Parser::build_ir_link_data() {
     }
     build_ir_callables();
     drain_lazy();
+    register_dispatchers();
+    {
+        auto emit_fp = [&](const String& sk, Func* f0) {
+            Func* f = same_entity(f0);
+            auto it = func_ids_.find(f);
+            if (it == func_ids_.end()) return;
+            for (const auto& e : d.fp_entries)
+                if (e.fn == f && e.sig_key == sk) return;
+            Type* vt = visible_func_type(f);
+            bool can_w = !vt->variadic && (!f->cls || f->is_static) && !(f->ty->noproto && !f->body) && fp_words(vt);
+            d.fp_entries.push_back({sk, f, it->second, (f->attrs & FnAttr::Weak) != 0, can_w});
+        };
+        for (const auto& [sk, fns] : addr_taken_)
+            for (Func* f : fns) emit_fp(sk, f);
+        for (const auto& [dsk, bases] : mfp_bases_) {
+            Vec<const MfpBase*> steps;
+            for (const MfpBase& b : bases) steps.push_back(&b);
+            for (usize w = 0; w < steps.size(); ++w) {
+                const MfpBase* b = steps[w];
+                if (auto at = addr_taken_.find(b->base_sig); at != addr_taken_.end())
+                    for (Func* f : at->second) emit_fp(dsk, f);
+                if (auto nb = mfp_bases_.find(b->base_sig); nb != mfp_bases_.end())
+                    for (const MfpBase& c : nb->second)
+                        if (c.base_sig != dsk && none_of(steps, [&](const MfpBase* s) { return s->base_sig == c.base_sig; }))
+                            steps.push_back(&c);
+            }
+        }
+        for (usize k = 0; k < func_by_id_.size(); ++k) {
+            Func* f = same_entity(func_by_id_[k]);
+            Type* st = (!f->cls || f->is_static) ? visible_func_type(f) : f->ty;
+            emit_fp(sig_key(st), f);
+        }
+    }
 
     // Classify any functions materialized during steps 5-6 (lazy virtual overrides, exc dtors, callables).
     for (Func* f : prog_.funcs) {
@@ -758,13 +888,19 @@ void Parser::build_ir_link_data() {
             fi.kind = 4;
         } else {
             fi.link_sym = fn_link_sym(f);
+            if (sym_is_tu_local(fi.link_sym)) {
+                fi.link_sym = "";
+                fi.kind = 4;
+                continue;
+            }
             if (!f->body) {
                 fi.kind = (f->attrs & FnAttr::Weak) ? 6 : 5;
                 fi.is_weak_undef = (f->attrs & FnAttr::Weak) != 0;
             } else if (f->attrs & FnAttr::Weak) {
                 fi.kind = 1;
-            } else if (f->declared_inline || f->in_class || f->tmpl_inst || f->inline_out_of_class
-                       || f->inline_friend || f->defaulted || f->implicit || f->constexpr_kind >= 2) {
+            } else if (f->declared_inline || f->in_class || f->tmpl_inst || f->inst_of || f->inline_out_of_class
+                       || f->inline_friend || f->defaulted || f->implicit || f->constexpr_kind >= 2
+                       || helper_set.contains(f)) {
                 fi.kind = 2;
             } else {
                 fi.kind = 0;

@@ -803,6 +803,95 @@ int getservbyport_r(int port, const char* proto, struct servent* out, char* buf,
 void endprotoent(void) {}
 void endservent(void) {}
 char* gettext(const char* s) { return (char*)s; }
+//@section-cr dlfcn.h
+void* dlvsym(void* h, const char* sym, const char* ver) {
+  (void)ver;
+  return dlsym(h, sym);
+}
+//@section-cr dirent.h
+int readdir_r(DIR* d, struct dirent* entry, struct dirent** result) {
+  errno = 0;
+  struct dirent* e = readdir(d);
+  if (!e) {
+    *result = 0;
+    return errno;
+  }
+  *entry = *e;
+  *result = entry;
+  return 0;
+}
+//@section-cr time.h ctime
+time_t timelocal(struct tm* tm) { return mktime(tm); }
+#if !defined(__APPLE__)
+//@section-cr stdlib.h cstdlib
+const char* getprogname(void) { return "ftlc"; }
+#endif
+//@section-cr fcntl.h
+int fallocate64(int fd, int mode, long off, long len) { return fallocate(fd, mode, off, len); }
+//@section-cr errno.h cerrno argp.h argz.h error.h string mutex system_error
+typedef int error_t;
+//@section-cr execinfo.h
+int backtrace(void** buf, int size) {
+  (void)buf;
+  (void)size;
+  return 0;
+}
+char** backtrace_symbols(void* const* buf, int size) {
+  if (size <= 0) return (char**)malloc(sizeof(char*));
+  unsigned long ptrs = (unsigned long)size * sizeof(char*);
+  unsigned long stride = 24;
+  char* mem = (char*)malloc(ptrs + (unsigned long)size * stride);
+  if (!mem) return 0;
+  char** out = (char**)mem;
+  char* s = mem + ptrs;
+  for (int i = 0; i < size; i++) {
+    out[i] = s;
+    snprintf(s, stride, "[%p]", buf ? buf[i] : (void*)0);
+    s += stride;
+  }
+  return out;
+}
+void backtrace_symbols_fd(void* const* buf, int size, int fd) {
+  char line[32];
+  for (int i = 0; i < size; i++) {
+    int n = snprintf(line, sizeof line, "[%p]\n", buf ? buf[i] : (void*)0);
+    if (n > 0) (void)write(fd, line, (unsigned long)n);
+  }
+}
+//@section-cr netinet/tcp.h
+struct tcp_info {
+  unsigned char tcpi_state;
+  unsigned char tcpi_ca_state;
+  unsigned char tcpi_retransmits;
+  unsigned char tcpi_probes;
+  unsigned char tcpi_backoff;
+  unsigned char tcpi_options;
+  unsigned char tcpi_snd_wscale : 4, tcpi_rcv_wscale : 4;
+  unsigned int tcpi_rto;
+  unsigned int tcpi_ato;
+  unsigned int tcpi_snd_mss;
+  unsigned int tcpi_rcv_mss;
+  unsigned int tcpi_unacked;
+  unsigned int tcpi_sacked;
+  unsigned int tcpi_lost;
+  unsigned int tcpi_retrans;
+  unsigned int tcpi_fackets;
+  unsigned int tcpi_last_data_sent;
+  unsigned int tcpi_last_ack_sent;
+  unsigned int tcpi_last_data_recv;
+  unsigned int tcpi_last_ack_recv;
+  unsigned int tcpi_pmtu;
+  unsigned int tcpi_rcv_ssthresh;
+  unsigned int tcpi_rtt;
+  unsigned int tcpi_rttvar;
+  unsigned int tcpi_snd_ssthresh;
+  unsigned int tcpi_snd_cwnd;
+  unsigned int tcpi_advmss;
+  unsigned int tcpi_reordering;
+  unsigned int tcpi_rcv_rtt;
+  unsigned int tcpi_rcv_space;
+  unsigned int tcpi_total_retrans;
+};
 //@section-cr unistd.h
 char* getpass(const char* prompt) {
   static char buf[128];

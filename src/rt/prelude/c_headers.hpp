@@ -504,6 +504,59 @@ namespace abi {
 inline char* __cxa_demangle(const char* m, char* buf, size_t* n, int* status) { return std::__ftl_demangle(m, buf, n, status); }
 inline std::type_info* __cxa_current_exception_type() { return const_cast<std::type_info*>(std::__ftl_exc_type_info()); }
 }
+//@section ext/hash_map ext/hash_set
+namespace __gnu_cxx {
+template <class T> struct hash : std::hash<T> {};
+template <> struct hash<const char*> {
+  unsigned long operator()(const char* s) const noexcept {
+    unsigned long h = 0;
+    for (; s && *s; ++s) h = 5 * h + (unsigned char)*s;
+    return h;
+  }
+};
+template <> struct hash<char*> {
+  unsigned long operator()(const char* s) const noexcept { return hash<const char*>()(s); }
+};
+template <class K, class V, class H = hash<K>, class E = std::equal_to<K>, class A = std::allocator<std::pair<const K, V>>>
+struct hash_map : std::unordered_map<K, V, H, E, A> {
+  using Base = std::unordered_map<K, V, H, E, A>;
+  using Base::Base;
+  void resize(unsigned long n) { this->rehash(n); }
+};
+template <class K, class V, class H = hash<K>, class E = std::equal_to<K>, class A = std::allocator<std::pair<const K, V>>>
+struct hash_multimap : std::unordered_multimap<K, V, H, E, A> {
+  using Base = std::unordered_multimap<K, V, H, E, A>;
+  using Base::Base;
+  void resize(unsigned long n) { this->rehash(n); }
+};
+template <class K, class H = hash<K>, class E = std::equal_to<K>, class A = std::allocator<K>>
+struct hash_set : std::unordered_set<K, H, E, A> {
+  using Base = std::unordered_set<K, H, E, A>;
+  using Base::Base;
+  void resize(unsigned long n) { this->rehash(n); }
+};
+template <class K, class H = hash<K>, class E = std::equal_to<K>, class A = std::allocator<K>>
+struct hash_multiset : std::unordered_multiset<K, H, E, A> {
+  using Base = std::unordered_multiset<K, H, E, A>;
+  using Base::Base;
+  void resize(unsigned long n) { this->rehash(n); }
+};
+}
+//@section ext/random
+namespace __gnu_cxx {
+using sfmt19937 = std::mt19937;
+using sfmt19937_64 = std::mt19937_64;
+}
+//@section memory
+typedef long _Atomic_word;
+namespace __gnu_cxx {
+inline void __atomic_add_dispatch(_Atomic_word* __mem, long __val) noexcept {
+  __atomic_fetch_add(__mem, __val, 4);
+}
+inline _Atomic_word __exchange_and_add_dispatch(_Atomic_word* __mem, long __val) noexcept {
+  return __atomic_fetch_add(__mem, __val, 4);
+}
+}
 //@section elf.h link.h
 typedef unsigned short Elf64_Half;
 typedef unsigned int Elf64_Word;

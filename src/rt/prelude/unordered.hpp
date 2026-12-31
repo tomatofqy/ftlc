@@ -1,7 +1,7 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Rysana, Inc.
 
-//@section unordered_map unordered_set functional thread optional string_view string filesystem experimental/propagate_const bitset typeindex vector memory variant system_error coroutine
+//@section unordered_map unordered_set ext/hash_map ext/hash_set functional thread optional string_view string filesystem experimental/propagate_const bitset typeindex vector memory variant system_error coroutine
 template <class T> requires(is_integral_v<T> || is_enum_v<T> || is_same_v<T, __int128> || is_same_v<T, unsigned __int128>)
 unsigned long __ftl_hash(T v) { return (unsigned long)v; }
 template <class T> unsigned long __ftl_hash(T* p) { return (unsigned long)p; }
@@ -77,7 +77,7 @@ struct hash<T> {
   using __ftl_primary = T;
   unsigned long operator()(const T& v) const noexcept(noexcept(__ftl_hash(v))) { return __ftl_hash(v); }
 };
-//@section unordered_map unordered_set
+//@section unordered_map unordered_set ext/hash_map ext/hash_set
 
 __attribute__((noinline)) inline void* __ftl_buckets(unsigned long cnt, void (*undo)(void*), void* arg) {
   void* p = malloc(cnt * sizeof(void*));

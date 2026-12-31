@@ -553,12 +553,7 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
     ParamCv pcv = param_cv(ty, params);
     auto cv_differs = [&](const Func* f) { return f->param_cv.size() == pcv.size() && f->param_cv != pcv; };
     auto same_redecl_signature = [&](const Func* f) {
-        if (same_signature(f->ty, ty)) return true;
-        bool placeholder = ty->base == auto_ret_ || ty->base == auto_ref_ret_ || ty->base == decltype_auto_ret_;
-        if (!placeholder || f->hidden <= hidden || f->ty->params.size() < f->hidden) return false;
-        Type t = *f->ty;
-        t.params.erase(t.params.begin(), t.params.begin() + (f->hidden - hidden));
-        return same_signature(&t, ty);
+        return same_signature_from(f->ty, f->hidden, ty, hidden);
     };
     if (e && e->kind == EntryKind::Func && e->depth == 0 && cxx() && !in_runtime() && depth() == 0 && table_[name].size() > 1
         && static_cast<Func*>(e->p)->ns != cur_ns_) {
@@ -587,6 +582,7 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
         f->strict_noexcept = last_noexcept_strict_;
         f->noexcept_false = last_noexcept_spec_ && !last_noexcept_;
         f->runtime = in_runtime();
+        f->user_std = in_user_std_;
         f->c_runtime = runtime_c_pos(pos_);
         f->param_cv = pcv;
         f->extern_c = cxx() && user_extern_c_ && !in_runtime() && !cur_class_;
@@ -1861,7 +1857,8 @@ classify:
         if (t->is_scalar()) return a->args().empty() ? seq(ConvSeq::Standard, ConvSeq::Exact) : like(conv_seq(nullptr, t, a->args()[0], false));
         if (t->is_string())
             return a->args().empty()
-                    || (conv_seq(nullptr, t, a->args()[0], false).viable() && !is_str_view(unref(a->args()[0]->ty)))
+                    || (a->args()[0]->kind != ExprKind::InitList
+                        && conv_seq(nullptr, t, a->args()[0], false).viable() && !is_str_view(unref(a->args()[0]->ty)))
                     || (a->args()[0]->ty->is_arith() && narrows(a->args()[0], char_type) == 0
                         && conv_seq(nullptr, char_type, a->args()[0], false).viable())
                 ? seq(ConvSeq::User, ConvSeq::Exact) : bad;
@@ -2006,12 +2003,15 @@ class_ref:
             ConvSeq tmp = cxx() && !q->copy_in && !q->rref && !((q->pcv | b->cv) & Type::cv_const) ? bad : seq(ConvSeq::User, ConvSeq::Exact);
             if (a->kind == ExprKind::InitList && a->args().size() == 2 && a->args()[1]->ty && a->args()[1]->ty->is_string())
                 return bad;
+            auto nested_nonempty = [](Expr* x) { return x->kind == ExprKind::InitList && !x->args().empty(); };
             auto pair_ctor = [&](Expr* x, Expr* y) {
-                return !x->ty || !y->ty || x->kind == ExprKind::InitList || y->kind == ExprKind::InitList
-                    || !unref(x->ty)->is_arith() || unref(y->ty)->is_arith();
+                if (x->kind == ExprKind::InitList || nested_nonempty(y)) return false;
+                return !x->ty || !y->ty || !unref(x->ty)->is_arith() || unref(y->ty)->is_arith();
             };
             if (a->kind == ExprKind::InitList
-                && (a->args().size() <= 1 || (a->args().size() == 2 && pair_ctor(a->args()[0], a->args()[1]))
+                && (a->args().empty()
+                    || (a->args().size() == 1 && !nested_nonempty(a->args()[0]))
+                    || (a->args().size() == 2 && pair_ctor(a->args()[0], a->args()[1]))
                     || std::all_of(a->args().begin(), a->args().end(), [](Expr* x) { return x->ty && x->ty->is_arith(); })))
                 return tmp;
             if (a->kind == ExprKind::Str || (at->kind == TypeKind::Ptr && at->base->kind == TypeKind::Char)
@@ -3665,6 +3665,7 @@ const Parser::AdlSet& Parser::adl_set(const Vec<Expr*>& args) {
         }
         if (t->is_class() && t->sd) {
             push_class(t);
+            if (t->sd->fn_wrapper) self(self, t->base);
         } else if (t->is_enum) {
             if (const EnumDef* d = enum_def(Types::unqual(t)); d && !d->key.empty()) {
                 if (d->cls && !d->anon && d->cls->is_class() && d->cls->sd) enum_classes.push_back(d->cls);
@@ -3711,7 +3712,9 @@ const Parser::AdlSet& Parser::adl_set(const Vec<Expr*>& args) {
         if (!base) template_args_of(t);
         while (t->sd->outer) t = t->sd->outer;
         u32 ns = add_ns(t->sd->ns);
-        fresh.global_user |= !ns && (t->sd->user_class || t->sd->is_closure || (!t->sd->complete && !in_runtime()));
+        bool c_pod_struct = !ns && !t->sd->tmpl && !t->sd->spec_of && !t->sd->str_view && !t->sd->std_string
+            && !t->sd->fn_wrapper && t->sd->methods.empty() && t->sd->bases.empty() && !t->sd->polymorphic;
+        fresh.global_user |= !ns && (t->sd->user_class || t->sd->is_closure || c_pod_struct || (!t->sd->complete && !in_runtime()));
     }
     for (usize i = 0, n = work.size(); i < n; ++i)
         if (Type* o = work[i]->sd->outer; o && o->is_class() && o->sd && !base_only[i]) push_class(o);
@@ -3788,8 +3791,9 @@ void Parser::adl_cands(u32 sym, Vec<Expr*>& args, const Entry* seen, Vec<TArg>* 
     bool only_friends = seen && seen->kind == EntryKind::Func;
     for (const Func* f = only_friends ? static_cast<const Func*>(seen->p) : nullptr; f; f = f->next_overload)
         only_friends &= f->hidden_in && f->hidden_in->is_class();
-    auto own = [&](u32 n) {
-        if (!n && !as.global_user && !only_friends && !in_runtime() && fn_ && !fn_->runtime) return false;
+    auto own = [&](u32 n, bool in_std = false) {
+        if (!n && !(as.global_user || (lib_class && in_std)) && !only_friends && !in_runtime() && fn_ && !fn_->runtime)
+            return false;
         return (!as.unnamed && (!n || !nss_[n].inl)) || contains(as.own, adl_ns(n));
     };
     Vec<Pair<usize, bool>> found;
@@ -3817,7 +3821,7 @@ void Parser::adl_cands(u32 sym, Vec<Expr*>& args, const Entry* seen, Vec<TArg>* 
                                                  : false)) {
             Func* f = e->kind == EntryKind::Func ? static_cast<Func*>(e->p) : static_cast<TemplateDef*>(e->p)->plain;
             append_chain(cands, f, [&](const Func* f) {
-                return (!f->runtime && own(f->ns))
+                return (!f->runtime && own(f->ns, f->user_std))
                     || (f->hidden_in && contains(work, f->hidden_in->sd, &Type::sd));
             });
             continue;
@@ -3835,12 +3839,12 @@ void Parser::adl_cands(u32 sym, Vec<Expr*>& args, const Entry* seen, Vec<TArg>* 
                 return false;
             };
             for (Func* f = static_cast<Func*>(e->p); f; f = f->next_overload)
-                if (!hidden(f) && (f->runtime || (own(f->ns) && !adl_unit_hides(f, work)))) cands.push_back(f);
+                if (!hidden(f) && (f->runtime || (own(f->ns, f->user_std) && !adl_unit_hides(f, work)))) cands.push_back(f);
         } else if (e->kind == EntryKind::Template && !static_cast<TemplateDef*>(e->p)->is_class) {
             TemplateDef* first = static_cast<TemplateDef*>(e->p);
             if (!explicit_args)
                 for (Func* f = first->plain; f; f = f->next_overload)
-                    if (f->runtime || own(f->ns)) cands.push_back(f);
+                    if (f->runtime || own(f->ns, f->user_std)) cands.push_back(f);
             for (TemplateDef* td = first; td; td = td->next) {
                 if ((!latest && td->fwd_decl && !td->def) || (!td->runtime && !own(td->ns))) continue;
                 Vec<TArg> bound = explicit_args ? *explicit_args : Vec<TArg>{};
@@ -4054,14 +4058,19 @@ Expr* Parser::call_overload_set_impl(const Entry* e0, Vec<Expr*>& args, Vec<TArg
     }
     StringView q = (!inline_nss_ && nominated.empty()) || e->rt ? StringView()
         : interner().name(e->kind == EntryKind::Func ? static_cast<Func*>(e->p)->name : static_cast<TemplateDef*>(e->p)->name);
-    if (u32 n = q.empty() ? 0 : interner().intern(q.substr(q.rfind(':') + 1)); n && n < table_.size())
+    if (u32 n = q.empty() ? 0 : interner().intern(q.substr(q.rfind(':') + 1)); n && n < table_.size()) {
+        u32 using_ns = e->ns;
+        if (unqualified)
+            if (const Entry* le = lookup(n); le && le->p == e->p) using_ns = le->ns;
         for (usize i = 0; i < table_[n].size(); ++i)
-            if (const Entry& o = table_[n][i]; o.depth == 0 && (!o.rt || user_in(o)) && o.ns != ens
-                && (named_eff(o.ns) == named_eff(ens) || contains(nominated, o.ns))) {
+            if (const Entry& o = table_[n][i]; o.depth == 0 && (!o.rt || user_in(o)) && o.p != e->p && o.ns != ens
+                && (named_eff(o.ns) == named_eff(ens) || (using_ns != ens && named_eff(o.ns) == named_eff(using_ns))
+                    || contains(nominated, o.ns))) {
                 if (o.kind == EntryKind::Func && !explicit_args)
                     append_chain(cands, static_cast<Func*>(o.p), [](const Func*) { return true; });
                 if (o.kind == EntryKind::Template) add_template_cands(static_cast<TemplateDef*>(o.p), args, explicit_args, cands);
             }
+    }
     if (e->kind == EntryKind::Func) {
         Func* head = static_cast<Func*>(e->p);
         name = head->name;
@@ -4120,6 +4129,12 @@ Expr* Parser::call_overload_set_impl(const Entry* e0, Vec<Expr*>& args, Vec<TArg
             if (heads[h] != first && !explicit_args)
                 append_chain(cands, heads[h]->plain, [&](const Func* f) { return !late_overload(f->seq, f->ns, at, args); });
         for (TemplateDef* td = heads[h]; td; td = td->next) {
+            if (!td->owner && pos_ >= td->pos && pos_ < td->signature_end) {
+                if (!unqualified) continue;
+                const AdlSet& associated = adl_set(args);
+                u32 ns = ns_effective(td->ns);
+                if (!contains(associated.nss, ns) || (!ns && !associated.global_user && !in_runtime())) continue;
+            }
             if (heads.size() > 1) {
                 if (contains(seen, td)) break;
                 seen.push_back(td);

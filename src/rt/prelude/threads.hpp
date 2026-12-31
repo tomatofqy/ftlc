@@ -420,10 +420,12 @@ inline void yield() { sched_yield(); }
 template <class T> void sleep_until(const T& t) { __ftl_sleep_ns(__ftl_until_ns(t)); }
 }
 struct mutex {
+  using native_handle_type = int*;
   int __s = 0;
   mutex() noexcept {}
   mutex(const mutex&) = delete;
   mutex& operator=(const mutex&) = delete;
+  native_handle_type native_handle() { return &__s; }
   void lock() {
     if (__builtin_expect(!__ftl_threaded && !__s, 1)) __s = 1;
     else __ftl_mutex_lock(&__s);

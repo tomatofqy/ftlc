@@ -728,6 +728,11 @@ basic_ostream<char, Tr>& operator<<(basic_ostream<char, Tr>& os, const basic_str
 template <class Tr> basic_ostream<char, Tr>& operator<<(basic_ostream<char, Tr>& os, string_view s) {
   return os.__put(s.data(), (long)s.size());
 }
+template <class C, class Tr>
+basic_ostream<C, Tr>& __ostream_insert(basic_ostream<C, Tr>& os, const C* s, long n) {
+  if constexpr (is_same_v<C, char>) return os.__put(s, n);
+  else return os.write(s, n);
+}
 template <class S, class T> requires(is_convertible_v<S*, ostream*> && !is_lvalue_reference_v<S>)
 S&& operator<<(S&& os, const T& x) {
   (ostream&)os << x;

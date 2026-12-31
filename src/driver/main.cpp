@@ -978,8 +978,18 @@ Options parse_args(int argc, char** argv) {
             std::puts("install: \nprograms: \nlibraries: ");
             std::exit(0);
         }
-        else if (a == "-include" && i + 1 < argc) {
+        else if ((a == "-include" || a == "-imacros") && i + 1 < argc) {
             String f = argv[++i];
+            if (struct stat st; stat(f.c_str(), &st) == 0 && S_ISREG(st.st_mode) && f[0] != '/')
+                f = Ftl::current_dir() + "/" + f;
+            o.predefs += "#include \"" + f + "\"\n";
+        } else if (a.starts_with("-include") && a.size() > 8) {
+            String f = a.substr(8);
+            if (struct stat st; stat(f.c_str(), &st) == 0 && S_ISREG(st.st_mode) && f[0] != '/')
+                f = Ftl::current_dir() + "/" + f;
+            o.predefs += "#include \"" + f + "\"\n";
+        } else if (a.starts_with("-imacros") && a.size() > 8) {
+            String f = a.substr(8);
             if (struct stat st; stat(f.c_str(), &st) == 0 && S_ISREG(st.st_mode) && f[0] != '/')
                 f = Ftl::current_dir() + "/" + f;
             o.predefs += "#include \"" + f + "\"\n";
@@ -1021,7 +1031,8 @@ Options parse_args(int argc, char** argv) {
         }
         else if (!Ftl::target_os_unix && wasm_feature_option(a)) continue;
         else if ((a == "-Xlinker" || a == "-Xassembler") && i + 1 < argc) ++i;
-        else if (a == "-nostdinc" || a == "-nostdinc++" || a == "-save-temps") continue;
+        else if (a == "-nostdinc" || a == "-nostdinc++" || a == "-save-temps"
+                 || a == "-fpermissive" || a == "-fno-permissive") continue;
         else if ((a.starts_with("-l") || a.starts_with("-L")) && (a.size() > 2 || i + 1 < argc)) {
             String v = a.size() > 2 ? a.substr(2) : String(argv[++i]);
             if (a[1] == 'L') o.lib_dirs.push_back(std::move(v));
@@ -2485,10 +2496,13 @@ String take_forced_includes(String& predefs) {
     predefs = std::move(rest);
     return forced;
 }
-void resolve_forced(String& forced, IncludeFiles& inc, bool cxx) {
+void resolve_forced(String& forced, IncludeFiles& inc, bool cxx, const String& from = "") {
+    String dir;
+    if (usize sl = from.rfind('/'); sl != String::npos) dir = from.substr(0, sl);
     for (usize q = 0; (q = forced.find('"', q)) != String::npos;) {
         usize e = forced.find('"', ++q);
-        String name = forced.substr(q, e - q), found = inc.resolve_include(name, false, "");
+        String name = forced.substr(q, e - q), found = inc.resolve_include(name, false, dir);
+        if (found.empty() && !dir.empty()) found = inc.resolve_include(name, false, "");
         struct stat st;
         if (found.empty() && Ftl::builtin_header(name, cxx)) {
             q = forced.find('\n', e) + 1;
@@ -2517,7 +2531,7 @@ bool pull_units(const Vec<Unit>& units, IncludePlan& plan, Vec<u8>& main_lines) 
         if (s == plan.searches.size()) plan.searches.push_back(std::move(search)), plan.search_cxx.push_back(u.cxx);
         String forced = take_forced_includes(own[k]);
         IncludeFiles inc{u.include_dirs, u.quote_count};
-        resolve_forced(forced, inc, u.cxx);
+        resolve_forced(forced, inc, u.cxx, u.path);
         own[k] += forced;
         String target = isa_predefs(pragma_target_isa(u.src, u.isa, u.scan.pragmas));
         auto t = std::ranges::find(targets, target);
@@ -3078,12 +3092,14 @@ int compile_ir_link(Options& opt, Vec<Unit>& units) {
         unit_names.push_back(u.shown.empty() ? u.path : u.shown);
     }
     String fallback;
+    Vec<Pair<IR::Function*, IR::Function*>> undef_calls;
     IR::LinkIrOptions li_opts;
     li_opts.main_optional = opt.assembly || opt.reactor;
     li_opts.reactor = opt.reactor;
     li_opts.assembly = opt.assembly;
     li_opts.unit_names = &unit_names;
     li_opts.fallback_out = &fallback;
+    li_opts.undef_calls_out = &undef_calls;
 
     IR::Module mod;
     if (!IR::link_ir_units(blobs, li_opts, mod)) {
@@ -3127,6 +3143,13 @@ int compile_ir_link(Options& opt, Vec<Unit>& units) {
         exe.memo_all = !memo.disk.empty() || pack;
     }
     IR::optimize(mod, opt.opt_level, &exe);
+    if (!undef_calls.empty() && !opt.assembly) {
+        UnorderedSet<const IR::Function*> reported;
+        for (auto [g, user] : undef_calls) {
+            if (!g->undefined_called || !reported.insert(g).second) continue;
+            error(SrcLoc{}, "undefined reference to '{}' (called from '{}')", g->name, user ? user->name : String("<root>"));
+        }
+    }
     if (diag_errors()) diag_finish();
     auto t4 = stamp();
     Ftl::LoopStats l4 = loops();
@@ -3521,7 +3544,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
     parse_setup.main_optional = opt.assembly || object || opt.reactor;
-    parse_setup.ir_unit_mode = object && opt.ir_obj && !opt.syntax_only && opt.pgo == Options::Pgo::None && !opt.link.debug;
+    parse_setup.ir_unit_mode = object && opt.ir_obj && !opt.syntax_only && opt.pgo == Options::Pgo::None;
     Program prog = parse(lx, user_start, cxx);
     parse_setup.ir_unit_mode = false;
     if (opt.test_crash == 1) raise(SIGSEGV);

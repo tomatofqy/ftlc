@@ -116,8 +116,10 @@ static constexpr const char* owning_nullary[] = {
 
 Type* Parser::owning_member_host(Type* base, u32 name) {
     Type* host = owning_host(base);
+    if (host) complete_lazy(host);
     if (host && class_member_named(host, name)) return host;
     host = owning_common_host(base);
+    if (host) complete_lazy(host);
     return host && class_member_named(host, name) ? host : nullptr;
 }
 
@@ -156,6 +158,7 @@ void Parser::owning_candidates(Expr* obj, u32 name, Vec<Expr*>& args, Vec<Func*>
     Vec<Func*> methods;
     auto collect = [&](Type* host) {
         if (!host) return;
+        complete_lazy(host);
         collect_methods(host, name, methods);
         if (!member_templates_named(host->sd, name).empty()) {
             Vec<Expr*> full{obj};

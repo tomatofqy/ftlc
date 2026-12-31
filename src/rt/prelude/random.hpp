@@ -1,11 +1,11 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Rysana, Inc.
 
-//@section random algorithm
+//@section random ext/random algorithm
 template <class G> concept uniform_random_bit_generator = invocable<G&> && unsigned_integral<invoke_result_t<G&>>
     && requires { { G::min() } -> same_as<invoke_result_t<G&>>; { G::max() } -> same_as<invoke_result_t<G&>>;
                   requires bool_constant<(G::min() < G::max())>::value; };
-//@section random
+//@section random ext/random
 unsigned int __ftl_getrandom32();
 template <class Q> concept __ftl_seed_seq = requires(Q& q, unsigned int* p) { q.generate(p, p); };
 class seed_seq {

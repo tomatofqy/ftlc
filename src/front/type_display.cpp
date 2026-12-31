@@ -487,7 +487,9 @@ String Parser::display_struct_text(const Type* t) {
             r = String(sn.empty() || sn.starts_with("(tu") ? "{anonymous}" : sn) + "::" + r;
         }
         if (r.empty() && !n.starts_with("__")) {
-            if (td ? td->runtime : !sd->ns && [&] {
+            bool c_pod = !sd->tmpl && !sd->spec_of && !sd->str_view && !sd->std_string && !sd->fn_wrapper
+                && sd->methods.empty() && sd->bases.empty() && !sd->polymorphic;
+            if (td ? td->runtime : !sd->ns && !c_pod && [&] {
                     shown_scoped_ = true;
                     const Entry* e = lookup(sd->name);
                     return e && e->kind == EntryKind::Type && (e->rt || (e->in_std && e->p == t));

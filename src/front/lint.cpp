@@ -541,8 +541,17 @@ bool Parser::nested_declarator() const {
     Tok t1 = peek(1).kind;
     if (t1 == Tok::LParen) return peek(2).kind != Tok::RParen && !is_type_start(2);
     if (t1 == Tok::LBrack) return paren_array_declarator(0);
-    return t1 == Tok::Ident && (peek(2).kind == Tok::LBrack || (!cxx() && peek(2).kind == Tok::LParen))
-        && !is_type_start(1);
+    if (t1 == Tok::Ident && !is_type_start(1)) {
+        if (peek(2).kind == Tok::LBrack) return true;
+        if (peek(2).kind == Tok::LParen) {
+            if (!cxx()) return true;
+            if (peek(3).kind == Tok::RParen || is_type_start(3)) {
+                usize close = paren_close(2);
+                if (close && peek(close + 1).kind == Tok::RParen) return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool Parser::lib_attr_ahead() const {

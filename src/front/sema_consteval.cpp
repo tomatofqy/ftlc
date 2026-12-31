@@ -2526,7 +2526,8 @@ struct ConstEval {
         if ((f->runtime || !f->body) && !f->ce_plain && native(f, vals(), &nv)) return nv;
         if (!ok) return 0;
         if (!f->body && f->dispatch_of() && !(f = devirtualize(f->dispatch_of(), vals()))) return fail(), 0;
-        if (!f->body && f->constexpr_kind == 1 && !p->defining_.empty()) return fail(), 0;
+        if (!f->body && !p->defining_.empty()
+            && (f->constexpr_kind == 1 || p->nonconstexpr_library_templates_.contains(f))) return fail(), 0;
         if (!f->body) parse_body(f);
         usize nargs = argstack.size() - base;
         if (!f->body && !f->runtime && f->constexpr_kind >= 2) [[unlikely]] {

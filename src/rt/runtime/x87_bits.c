@@ -1135,12 +1135,14 @@ static const unsigned char __ftl_debruijn64[64] = {0, 1, 2, 53, 3, 7, 54, 27, 4,
 int __builtin_ctzll(unsigned long x) { return __ftl_debruijn64[((x & (0UL - x)) * 0x022fdd63cc95386dUL) >> 58]; }
 int __builtin_ctzl(unsigned long x) { return __builtin_ctzll(x); }
 int __builtin_ctz(unsigned int x) { return __builtin_ctzll((unsigned long)x); }
+int __builtin_ctzs(unsigned short x) { return __builtin_ctzll((unsigned long)x); }
 int __builtin_clzll(unsigned long x) {
   x |= x >> 1; x |= x >> 2; x |= x >> 4; x |= x >> 8; x |= x >> 16; x |= x >> 32;
   return 63 - __ftl_debruijn64[((x - (x >> 1)) * 0x022fdd63cc95386dUL) >> 58];
 }
 int __builtin_clzl(unsigned long x) { return __builtin_clzll(x); }
 int __builtin_clz(unsigned int x) { return __builtin_clzll((unsigned long)x) - 32; }
+int __builtin_clzs(unsigned short x) { return __builtin_clzll((unsigned long)x) - 48; }
 unsigned long __ftl_stdc(int op, unsigned long x, int bits) {
   unsigned long m = bits == 64 ? ~0UL : (1UL << bits) - 1;
   x &= m;

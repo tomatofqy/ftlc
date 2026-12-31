@@ -445,6 +445,8 @@ class Lowerer {
                 }
                 for (const auto& [prio, fn] : ld.tu_inits)
                     if (fn) l.func_of(fn);
+                for (Func* ef : ld.explicit_exports)
+                    if (ef && ef->body) l.func_of(ef);
                 if (ld.tu_tls_fini) l.func_of(ld.tu_tls_fini);
                 for (const auto& fp : ld.fp_entries)
                     if (fp.fn) l.func_of(fp.fn);

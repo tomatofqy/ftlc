@@ -204,6 +204,7 @@ struct LinkIrOptions {
     bool assembly = false;
     const Vec<String>* unit_names = nullptr;
     String* fallback_out = nullptr;
+    Vec<Pair<Function*, Function*>>* undef_calls_out = nullptr;
 };
 
 // Serialize a single lowered TU (mod + meta) into an FTLC-IR1 binary payload.

@@ -144,6 +144,7 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
                 std::memcpy(g->data().data(), &id, 8);
                 g->has_init = true;
                 prog_.weak_addrs.push_back({f, g});
+                if (prog_.ir_link) prog_.ir_link->global_id_relocs.push_back({g, 0, 8, 0, id});
             }
             return cast(var_ref(g, loc), ptr(vt));
         }
@@ -1196,7 +1197,7 @@ bool Parser::inline_callable_now(Type* cls) {
 }
 
 void Parser::check_wrapper_target(Type* wt, Expr* c, SrcLoc loc) {
-    if (!cxx() || c->kind == ExprKind::FuncRef || c->kind == ExprKind::InitList
+    if (!cxx() || comma_last(c)->kind == ExprKind::FuncRef || c->kind == ExprKind::InitList
         || (c->kind == ExprKind::Int && !c->ival) || (c->ty->is_struct() && c->ty->sd == wt->sd))
         return;
     Type* a = c->is_lvalue() && !c->xvalue ? ref_cv(Types::unqual(c->ty), obj_const(c) ? Type::cv_const : 0) : c->ty;

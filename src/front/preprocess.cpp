@@ -1177,13 +1177,15 @@ const HeaderInt* find_header_int(StringView name) {
         {"MCAST_UNBLOCK_SOURCE", 44}, {"MCAST_LEAVE_GROUP", 45}, {"MCAST_JOIN_SOURCE_GROUP", 46},
         {"MCAST_LEAVE_SOURCE_GROUP", 47},
 #endif
-        {"IP_PKTINFO", 8}, {"IP_RECVTOS", 13}, {"IP_TOS", 1}, {"IP_TTL", 2}, {"IP_MULTICAST_IF", 32}, {"IP_MULTICAST_TTL", 33},
+        {"IP_PKTINFO", 8}, {"IP_MTU_DISCOVER", 10}, {"IP_RECVERR", 11}, {"IP_RECVTTL", 12}, {"IP_RECVTOS", 13},
+        {"IP_MTU", 14}, {"IP_PMTUDISC_DONT", 0}, {"IP_PMTUDISC_WANT", 1}, {"IP_PMTUDISC_DO", 2},
+        {"IPV6_RECVERR", 25}, {"IP_TOS", 1}, {"IP_TTL", 2}, {"IP_MULTICAST_IF", 32}, {"IP_MULTICAST_TTL", 33},
         {"IP_MULTICAST_LOOP", 34}, {"IP_ADD_MEMBERSHIP", 35}, {"IP_DROP_MEMBERSHIP", 36}, {"TCP_NODELAY", 1},
 #if !defined(FTL_OS_MACOS)
         {"TCP_CORK", 3},
 #endif
         {"TCP_MAXSEG", 2}, {"TCP_KEEPIDLE", 4}, {"TCP_KEEPINTVL", 5}, {"TCP_KEEPCNT", 6},
-        {"TCP_DEFER_ACCEPT", 9}, {"TCP_QUICKACK", 12}, {"TCP_USER_TIMEOUT", 18}, {"TCP_FASTOPEN", 23},
+        {"TCP_DEFER_ACCEPT", 9}, {"TCP_INFO", 11}, {"TCP_QUICKACK", 12}, {"TCP_USER_TIMEOUT", 18}, {"TCP_FASTOPEN", 23},
         {"TCP_NOTSENT_LOWAT", 25}, {"MSG_OOB", 1}, {"MSG_PEEK", 2}, {"MSG_DONTROUTE", 4}, {"MSG_TRUNC", 32},
         {"MSG_DONTWAIT", 64}, {"MSG_WAITALL", 256}, {"MSG_NOSIGNAL", 16384}, {"MSG_MORE", 32768},
         {"MSG_CMSG_CLOEXEC", 1073741824}, {"MSG_ZEROCOPY", 67108864}, {"SHUT_RD", 0}, {"SHUT_WR", 1}, {"SHUT_RDWR", 2},
@@ -1473,11 +1475,15 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm, bool u
                     "bit_AVX512VPOPCNTDQ (1 << 14)\nbit_LAHF_LM (1 << 0)\n");
     }
 #endif
-    if (included("endian.h"))
+    if (included("endian.h") || included("sys/types.h") || included("netinet/in.h") || included("arpa/inet.h"))
         fn("htobe16(x) __builtin_bswap16(x)\nbe16toh(x) __builtin_bswap16(x)\nhtole16(x) ((unsigned short)(x))\n"
            "le16toh(x) ((unsigned short)(x))\nhtobe32(x) __builtin_bswap32(x)\nbe32toh(x) __builtin_bswap32(x)\n"
            "htole32(x) ((unsigned int)(x))\nle32toh(x) ((unsigned int)(x))\nhtobe64(x) __builtin_bswap64(x)\n"
            "be64toh(x) __builtin_bswap64(x)\nhtole64(x) ((unsigned long)(x))\nle64toh(x) ((unsigned long)(x))\n");
+    if (included("sys/param.h"))
+        fn("howmany(x, y) (((x) + ((y) - 1)) / (y))\nroundup(x, y) ((((x) + ((y) - 1)) / (y)) * (y))\n");
+    if (included("sys/wait.h") || included("wait.h"))
+        text("__WCLONE 0x80000000\n__WALL 0x40000000\n");
     if (included("link.h")) fn("ElfW(t) Elf64_##t\n");
 #if defined(FTL_OS_LINUX)
     if (included("netinet/ip.h") || included("netinet/ip_icmp.h"))
@@ -1487,6 +1493,7 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm, bool u
 #endif
     if (included("unistd.h")) {
         intm("_POSIX_TIMERS", 200809);
+        intm("_SC_LEVEL1_DCACHE_LINESIZE", 190);
         if constexpr (target_os_macos) text("_POSIX_THREAD_ATTR_STACKSIZE 200112L\n");
         text("_POSIX_VERSION 200809L\n_POSIX_THREADS 200809L\n_POSIX_MONOTONIC_CLOCK 0\n_XOPEN_VERSION 700\n");
     }
@@ -1512,6 +1519,11 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm, bool u
            "(b)->tv_usec; if ((r)->tv_usec >= 1000000) { ++(r)->tv_sec; (r)->tv_usec -= 1000000; } } while (0)\n"
            "timersub(a, b, r) do { (r)->tv_sec = (a)->tv_sec - (b)->tv_sec; (r)->tv_usec = (a)->tv_usec - "
            "(b)->tv_usec; if ((r)->tv_usec < 0) { --(r)->tv_sec; (r)->tv_usec += 1000000; } } while (0)\n");
+    if (included("tar.h"))
+        text("TSUID 04000\nTSGID 02000\nTSVTX 01000\nTUREAD 00400\nTUWRITE 00200\nTUEXEC 00100\n"
+             "TGREAD 00040\nTGWRITE 00020\nTGEXEC 00010\nTOREAD 00004\nTOWRITE 00002\nTOEXEC 00001\n"
+             "REGTYPE '0'\nAREGTYPE '\\0'\nLNKTYPE '1'\nSYMTYPE '2'\nCHRTYPE '3'\nBLKTYPE '4'\n"
+             "DIRTYPE '5'\nFIFOTYPE '6'\nCONTTYPE '7'\nTMAGIC \"ustar\"\nTMAGLEN 6\nTVERSION \"00\"\nTVERSLEN 2\n");
     if (included("ftw.h"))
         text("FTW_F 0\nFTW_D 1\nFTW_DNR 2\nFTW_NS 3\nFTW_SL 4\nFTW_DP 5\nFTW_SLN 6\nFTW_PHYS 1\n"
                     "FTW_MOUNT 2\nFTW_CHDIR 4\nFTW_DEPTH 8\nFTW_ACTIONRETVAL 16\nFTW_CONTINUE 0\nFTW_STOP 1\n"
@@ -2438,8 +2450,10 @@ struct Preprocessor {
             for (const char* n : {"__STDCPP_FLOAT16_T__", "__STDCPP_FLOAT32_T__", "__STDCPP_FLOAT64_T__",
                                   "__STDCPP_FLOAT128_T__", "__STDCPP_BFLOAT16_T__"})
                 int_macro(n, 1);
-            if (target_has_threads)
+            if (target_has_threads) {
                 int_macro("__STDCPP_THREADS__", 1);
+                int_macro("_REENTRANT", 1);
+            }
             int_macro("__cplusplus", lex_options.cxx26 ? 202400 : 202302, true);
         } else {
             int_macro("__GNUC_STDC_INLINE__", 1);
@@ -2486,6 +2500,11 @@ struct Preprocessor {
         if (included("netdb.h")) text_macros("h_addr h_addr_list[0]\n");
         if (included("netinet/in.h") || included("arpa/inet.h") || included("netdb.h"))
             text_macros("IN6ADDR_ANY_INIT { { 0 } }\nIN6ADDR_LOOPBACK_INIT { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } }\n");
+        if (included("sys/cdefs.h") || included("features.h") || included("sys/types.h") || included("pthread.h")
+            || included("unistd.h") || included("sys/socket.h") || included("netinet/in.h") || included("arpa/inet.h")
+            || included("netdb.h") || included("resolv.h") || included("arpa/nameser.h") || included("sys/epoll.h"))
+            text_macros(lex_options.cxx ? "__BEGIN_DECLS extern \"C\" {\n__END_DECLS }\n"
+                                        : "__BEGIN_DECLS\n__END_DECLS\n");
         if (!lex_options.cxx) {
             auto hide = [&](const char* n) { macros.erase(interner().intern(n)); };
             if (included("inttypes.h")) define_inttypes_macros(), define_inttypes_macros(true);
@@ -4221,6 +4240,8 @@ struct Preprocessor {
 
     void push_pop_macro(bool push, StringView name) {
         u32 sym = interner().intern(name);
+        if (share && !replaying && !open_reads.empty())
+            read_log.push_back({sym, open_reads.back().n, u8(push ? 5 : 6), {}});
         if (push) {
             const Macro* m = macros.find(sym);
             if (!open_reads.empty()) note_dep(sym, value_of(sym));
@@ -4229,6 +4250,8 @@ struct Preprocessor {
         }
         for (usize k = pushed_macros.size(); k-- > 0;)
             if (pushed_macros[k].first == sym) {
+                for (OpenRead& r : open_reads)
+                    if (k < r.macro_from) r.kept = false;
                 unit_change(sym);
                 if (pushed_macros[k].second.first) {
                     macros[sym] = std::move(pushed_macros[k].second.second);
@@ -4240,6 +4263,7 @@ struct Preprocessor {
                 log_change(sym);
                 return;
             }
+        for (OpenRead& r : open_reads) r.kept = false;
     }
     Vec<u32> poisoned;
     [[gnu::noinline]] void poison_names() {
@@ -5491,6 +5515,8 @@ struct Preprocessor {
                 reuse(c.read, c.sym);
             } else if (c.kind == 4) {
                 ++next_counter;
+            } else if (c.kind == 5 || c.kind == 6) {
+                push_pop_macro(c.kind == 5, interner().name(c.sym));
             } else if (c.kind == 3) {
                 if (has_read(c.read, c.sym)) {
                     if (auto r = reads.find(c.read); r != reads.end()) k = r->second.second - 1;
@@ -5549,6 +5575,7 @@ struct Preprocessor {
         bool kept;
         i64 counter;
         usize state_from = 0;
+        usize macro_from = 0;
         UnorderedMap<u32, Pair<u32, u32>> was;
     };
     UnorderedMap<u32, Vec<FileRead>> file_reads;
@@ -5757,9 +5784,10 @@ struct Preprocessor {
         bool unnamed = false;
         Vec<u8> braces;
         usize inside = 0, parens = 0;
-        bool is_static = false, is_const = false, call = false, ns = false, in_static = false, first = true, init = false;
+        bool is_static = false, is_const = false, is_extern = false, is_inline = false;
+        bool call = false, ns = false, in_static = false, first = true, init = false;
         bool shared = false, tmpl = false;
-        auto fresh = [&] { is_static = is_const = shared = tmpl = call = ns = init = false, parens = 0, first = true; };
+        auto fresh = [&] { is_static = is_const = is_extern = is_inline = shared = tmpl = call = ns = init = false, parens = 0, first = true; };
         for (usize k = 0; k < s.size(); ++k) {
             Tok t = s[k].kind;
             if (t == Tok::Hash && s[k].line_start) {
@@ -5785,6 +5813,8 @@ struct Preprocessor {
                 is_static |= w == 1;
             }
             if (t == Tok::KwNamespace && k + 1 < s.size() && s[k + 1].kind == Tok::LBrace) unnamed = true;
+            if (t == Tok::KwExtern) is_extern = true;
+            if (t == Tok::KwInline) is_inline = true;
             if (t == Tok::KwNamespace || (t == Tok::KwExtern && first)) ns = true;
             else if (t == Tok::KwStatic) is_static = true;
             else if (t == Tok::KwInline || t == Tok::KwTemplate) shared = true, tmpl |= t == Tok::KwTemplate;
@@ -5799,7 +5829,8 @@ struct Preprocessor {
                 return 2;
             bool ends = t == Tok::Semi || (parens == 0 && (t == Tok::Assign || t == Tok::LBrace));
             if (internal && ends && is_static && call && t == Tok::LBrace && !inside) *internal = true;
-            if (ends && is_static && !is_const && !(call && t == Tok::LBrace) && (!inside || in_static)) return 2;
+            if (ends && (is_static || (is_const && !is_extern && !is_inline && !shared))
+                && !(call && t == Tok::LBrace) && (!inside || in_static)) return 2;
             if (ends && is_static && tmpl && !call && !inside) return 2;
             if (inside && in_static && lex_options.cxx
                 && (t == Tok::KwStruct || t == Tok::KwClass || t == Tok::KwEnum || (t == Tok::Ident && s[k].sym == S_union)
@@ -6065,6 +6096,7 @@ struct Preprocessor {
         if (!open_reads.empty()) read_log.push_back({read_guard_sym[n], n, 3, {}});
         if (!open_reads.empty() && c == 0) read_nested[open_reads.back().n].push_back(n);
         open_reads.push_back({{}, {}, {}, {}, {}, {}, n, u32(read_log.size()), frames.size() + 1, c, include_ctx, true, next_counter});
+        open_reads.back().macro_from = pushed_macros.size();
         open_reads.back().state_from = file_state_of(file) == 1 ? ~usize{0} : dst->size();
         u32 guard = g ? g : po ? 0 : bg;
         if (guard)

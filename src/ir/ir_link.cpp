@@ -1865,7 +1865,11 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                     fatal("multiple definition of global '{}'", key);
                 }
                 int r_new = glob_rank(pg.meta.kind), r_old = glob_rank(gw.kind);
-                if (r_new > r_old) {
+                bool better_init = r_new == r_old && r_new != 4
+                    && out.globals[usize(gw.out_idx)].zero
+                    && units[gw.def_unit].globals[gw.def_local].relocs.empty()
+                    && (!pg.zero || !pg.relocs.empty());
+                if (r_new > r_old || better_init) {
                     Global& ng = out.globals[usize(gw.out_idx)];
                     ng.size = max(ng.size, pg.size);
                     ng.align = max(ng.align, pg.align);
@@ -1948,13 +1952,23 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
     Vec<Pair<u32, Function*>> all_tu_inits;
     Vec<Function*> all_tu_tls_finis;
 
+    auto tu_key = [](usize u, const String& k) -> String {
+        if (k.find("(anonymous") != String::npos || k.find("__lambda") != String::npos || k.find("::(") != String::npos)
+            return "@tu" + std::to_string(u) + "::" + k;
+        return k;
+    };
+
     for (usize u = 0; u < n_units; ++u) {
         const ParsedUnit& pu = units[u];
         fn_maps[u].resize(pu.funcs.size(), nullptr);
         for (usize f = 0; f < pu.funcs.size(); ++f) {
             const ParsedFuncHeader& fh = pu.funcs[f];
             if (fh.meta.kind == LinkKind::Dispatcher) {
-                String dkey = std::to_string(u8(fh.meta.disp_kind)) + ":" + fh.meta.disp_key + "\x1f" + fh.meta.aux_key;
+                bool qual_disp = fh.meta.disp_kind != DispKind::FpPtr && fh.meta.disp_kind != DispKind::FpWrap
+                    && fh.meta.disp_kind != DispKind::CallableMgr && fh.meta.disp_kind != DispKind::FpWide;
+                String dk = qual_disp ? tu_key(u, fh.meta.disp_key) : fh.meta.disp_key;
+                String ak = qual_disp ? tu_key(u, fh.meta.aux_key) : fh.meta.aux_key;
+                String dkey = std::to_string(u8(fh.meta.disp_kind)) + ":" + dk + "\x1f" + ak;
                 auto [it, fresh] = disp_map.try_emplace(dkey);
                 if (fresh) {
                     Function* df = alloc_func_shell(fh, fh.name);
@@ -1962,8 +1976,8 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                     DispRecord& dr = it->second;
                     dr.fn = df;
                     dr.kind = fh.meta.disp_kind;
-                    dr.disp_key = fh.meta.disp_key;
-                    dr.aux_key = fh.meta.aux_key;
+                    dr.disp_key = dk;
+                    dr.aux_key = ak;
                     dr.cid_offset = fh.meta.cid_offset;
                     dr.self_param = fh.meta.self_param;
                     dr.is_pure = fh.meta.is_pure;
@@ -2126,11 +2140,12 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
 
     for (usize u = 0; u < n_units; ++u) {
         for (const PolyClassMeta& pc : units[u].poly_classes) {
-            auto [it, fresh] = class_to_cid.try_emplace(pc.type_key, i32(merged_poly.size()) + 1);
+            String ptk = tu_key(u, pc.type_key);
+            auto [it, fresh] = class_to_cid.try_emplace(ptk, i32(merged_poly.size()) + 1);
             if (fresh) {
                 MergedPolyClass mpc;
                 mpc.cid = it->second;
-                mpc.type_key = pc.type_key;
+                mpc.type_key = ptk;
                 mpc.size = pc.size;
                 mpc.align = pc.align;
                 mpc.cid_offset = pc.cid_offset;
@@ -2149,12 +2164,12 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 mpc.ddel_fn = fn_maps[u][usize(pc.ddel_func_idx)];
             if (!mpc.mdel_fn && pc.mdel_func_idx >= 0 && usize(pc.mdel_func_idx) < fn_maps[u].size())
                 mpc.mdel_fn = fn_maps[u][usize(pc.mdel_func_idx)];
-            for (const PolyBaseMeta& b : pc.bases) mpc.bases.try_emplace(b.base_key, b);
+            for (const PolyBaseMeta& b : pc.bases) mpc.bases.try_emplace(tu_key(u, b.base_key), b);
             for (const PolyVOverrideMeta& vo : pc.voverrides) {
                 if (vo.target_func_idx >= fn_maps[u].size()) continue;
                 Function* tf = fn_maps[u][vo.target_func_idx];
                 if (!tf) continue;
-                mpc.voverrides.try_emplace(vo.vdisp_key,
+                mpc.voverrides.try_emplace(tu_key(u, vo.vdisp_key),
                                            VArm{tf, vo.this_delta, vo.covar_delta, vo.rebase, gcid, vo.covar_is_ptr});
             }
         }
@@ -2175,11 +2190,12 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
 
     for (usize u = 0; u < n_units; ++u) {
         for (const ExcTypeMeta& et : units[u].exc_types) {
-            auto [it, fresh] = exc_to_id.try_emplace(et.type_key, i32(merged_exc.size()) + 1);
+            String etk = tu_key(u, et.type_key);
+            auto [it, fresh] = exc_to_id.try_emplace(etk, i32(merged_exc.size()) + 1);
             if (fresh) {
                 MergedExcType met;
                 met.gid = it->second;
-                met.type_key = et.type_key;
+                met.type_key = etk;
                 met.header_size = et.header_size;
                 met.is_ptr = et.is_ptr;
                 met.is_void_ptr = et.is_void_ptr;
@@ -2192,7 +2208,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             met.header_size = max(met.header_size, et.header_size);
             if (!met.dtor && et.dtor_func_idx >= 0 && usize(et.dtor_func_idx) < fn_maps[u].size())
                 met.dtor = fn_maps[u][usize(et.dtor_func_idx)];
-            for (const ExcBaseMeta& eb : et.catchable_bases) met.catchable_bases.try_emplace(eb.base_key, eb.code);
+            for (const ExcBaseMeta& eb : et.catchable_bases) met.catchable_bases.try_emplace(tu_key(u, eb.base_key), eb.code);
         }
     }
 
@@ -2555,6 +2571,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 }
                 if (i->op == Op::Call && i->callee) {
                     if (i->callee->undefined || i->callee->blocks.empty()) {
+                        i->callee->undefined = true;
                         undef_calls.push_back({i->callee, f});
                     } else {
                         enqueue(i->callee);
@@ -2564,7 +2581,9 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         }
     }
 
-    if (!undef_calls.empty() && !opts.assembly) {
+    if (opts.undef_calls_out) {
+        *opts.undef_calls_out = std::move(undef_calls);
+    } else if (!undef_calls.empty() && !opts.assembly) {
         UnorderedSet<const Function*> reported;
         for (auto [g, user] : undef_calls) {
             if (!reported.insert(g).second) continue;

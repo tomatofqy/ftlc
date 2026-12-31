@@ -409,7 +409,15 @@ bool Parser::arm_converts_to_class(Expr* x, Type* ct) {
     if (x->ty->is_class() && (x->ty->sd == ct->sd || is_base_of(ct, x->ty, nullptr))) return true;
     if (x->ty->is_class() && is_base_of(x->ty, ct, nullptr)) return false;
     if (x->ty->is_class() && has_conversion_to(x, ct)) return true;
-    if (is_function_wrapper(ct)) return true;
+    if (is_function_wrapper(ct)) {
+        if (x->ty->is_integer() && x->kind == ExprKind::Int && null_ptr_const(x)) return true;
+        const Expr* value = comma_last(x);
+        if (value->kind == ExprKind::FuncRef)
+            return !value->fn->next_overload && wrapper_accepts(ct, visible_func_type(value->fn));
+        Type* arg = x->is_lvalue() && !x->xvalue
+            ? ref_cv(Types::unqual(x->ty), obj_const(x) ? Type::cv_const : 0) : x->ty;
+        return wrapper_accepts(ct, arg);
+    }
     if (ct->sd->str_view) return !x->ty->is_class() || x->ty->sd->std_string || string_like_base(x->ty);
     Vec<Func*> ctors;
     for (Func* m : ct->sd->methods)
@@ -2413,7 +2421,7 @@ Expr* Parser::postfix_full(Expr* e) {
                     e = dependent_value_ref(loc);
                     continue;
                 }
-                if (sfinae_) {
+                if (sfinae_ && !soft_depth) {
                     sfinae_fail_ = true;
                     if (is(Tok::LParen)) skip_parens();
                     return int_lit(0, int_type, loc);

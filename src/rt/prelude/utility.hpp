@@ -181,6 +181,15 @@ template <class T, class... A> T __ftl_in_place_make(in_place_type_t<T>, A&&... 
 template <class T, class U, class... A> T __ftl_in_place_make(in_place_type_t<T>, initializer_list<U> l, A&&... a) { return T(l, static_cast<A&&>(a)...); }
 template <unsigned long I> struct in_place_index_t { explicit in_place_index_t() = default; };
 template <unsigned long I> inline constexpr in_place_index_t<I> in_place_index{};
+template <class Arg, class Result> struct unary_function {
+  using argument_type = Arg;
+  using result_type = Result;
+};
+template <class Arg1, class Arg2, class Result> struct binary_function {
+  using first_argument_type = Arg1;
+  using second_argument_type = Arg2;
+  using result_type = Result;
+};
 [[ftl::hooks(lib_less = less, lib_greater = greater)]];
 #define __FTL_TRANSPARENT2(N, OP) template <> struct N<void> { using is_transparent = void; \
   template <class A, class B> constexpr auto operator()(A&& a, B&& b) const -> decltype(static_cast<A&&>(a) OP static_cast<B&&>(b)) { \

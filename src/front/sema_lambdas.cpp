@@ -410,6 +410,14 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
     } else {
         fty = func(void_type, {}, false);
     }
+    for (Var* parameter : params) {
+        Type* type = parameter->ty;
+        if (type->kind == TypeKind::Ref) {
+            if (!type->copy_in) continue;
+            type = type->base;
+        }
+        if (!is_dependent(type)) complete_lazy(type);
+    }
     bool lam_mutable = false;
     u8 lam_flags = 0;
     lambda_specifiers(&lam_noexcept, &lam_mutable, &lam_flags, &lam_strict, fty, params);
