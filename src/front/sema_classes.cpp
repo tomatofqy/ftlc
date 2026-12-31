@@ -992,7 +992,10 @@ bool Parser::class_scope_names(Type* cls, Vec<Pair<u32, Entry>>& out, bool as_ba
     for (auto& [sym, t] : sd->nested) out.push_back({sym, {EntryKind::Type, 0, t, 0}});
     for (auto& [sym, td] : sd->nested_templates) out.push_back({sym, {EntryKind::Template, 0, td, 0}});
     for (auto& [sym, v, ety] : sd->enumerators) out.push_back({sym, {EntryKind::EnumConst, 0, ety, v}});
-    if (sd->tmpl) out.push_back({sd->tmpl->name, {EntryKind::Type, 0, cls, 0}});
+    if (sd->tmpl || (sd->spec_of && as_base))
+        out.push_back({sd->tmpl ? sd->tmpl->name : sd->spec_of->name, {EntryKind::Type, 0, cls, 0}});
+    else if (sd->name && sd->user_class)
+        out.push_back({sd->name, {EntryKind::Type, 0, cls, 0}});
     return true;
 }
 
@@ -1010,8 +1013,9 @@ void Parser::enter_class_scope_cached(Type* cls, TemplateDef* td) {
                 if (member_loads_pending(sym)) usable = false;
             if (usable) cs.unpending_at = pending_marks_;
         }
-        for (const TParamDef& p : td->params)
-            if (usable && frame_entry_in(cs, p.sym)) usable = false;
+        if (td)
+            for (const TParamDef& p : td->params)
+                if (usable && frame_entry_in(cs, p.sym)) usable = false;
         if (usable) {
             if (!cs.names.empty() && cs.names[0].second.depth != depth())
                 for (auto& [sym, e] : cs.names) e.depth = depth();
@@ -7186,7 +7190,7 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
         if (cns != cur_ns_ && inside) cur_ns_ = cns;
     }
     Func* saved_label_fn = enter_body(f, params);
-    enter_class_scope(cls);
+    enter_class_scope_cached(cls);
     auto bound_by_class = [&](usize i) {
         const auto& [sym, a] = f->lazy->bindings[i];
         for (Type* k = cls; k && k->is_struct() && k->sd; k = k->sd->outer)
@@ -7833,7 +7837,7 @@ void Parser::out_of_class_body(Type* cls, u32 name, Type* fty, Vec<Var*>& params
     bool defaulted = is(Tok::Assign) && peek(1).kind == Tok::KwDefault;
     bool declares = is(Tok::Semi) && spec_pending_;
     if (!target && tu_main_lines_ && (is(Tok::LBrace) || is(Tok::Colon) || defaulted || declares))
-        for (Func* m : cls->sd->methods)
+        for (Func* m : method_index(cls->sd)->by_name[name])
             if (m->method == name && m->body
                 && (is_inline || m->declared_inline || declares || main_line(peek().loc().line) != 1) && !m->inst_of
                 && m->const_method == last_const_qual_ && m->ref_qual == last_ref_qual_

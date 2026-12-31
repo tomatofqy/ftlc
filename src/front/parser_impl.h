@@ -707,6 +707,9 @@ class Parser : TokenCursor, ParseState, SoftState {
     UnorderedMap<u32, Type*> tags_;
     Vec<Pair<Func*, LazyBody*>> decl_only_insts_;
     Vec<Pair<Func*, usize>> decl_only_members_;
+    mutable Vec<u32> weak_attr_at_;
+    mutable bool weak_attr_valid_ = false;
+    mutable usize tu_end_lo_ = 0, tu_end_hi_ = 0;
     bool program_end_ = false;
     bool ref_images_ = false;
     bool unit_sees(usize at) const {
@@ -1319,7 +1322,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     UnorderedMap<usize, bool> virtual_scans_;
     Func* make_method(Type* cls, u32 name, Type* fty, Vec<Var*>& params, bool is_static);
     void enter_class_scope(Type* cls, bool as_base = false);
-    void enter_class_scope_cached(Type* cls, TemplateDef* td);
+    void enter_class_scope_cached(Type* cls, TemplateDef* td = nullptr);
     void class_scope_complete(Type* cls);
     void class_scope_sig(Type* cls, Vec<uptr>& sig) const;
     bool class_scope_names(Type* cls, Vec<Pair<u32, Entry>>& out, bool as_base = false) const;
@@ -2192,6 +2195,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     usize prog_end_ = 0;
     void shift_token_tables(usize after, isize by) {
         for (LexResult::AttrRec& r : lx_.attrs) r.at = u32(r.at + (r.at > after ? by : 0));
+        weak_attr_valid_ = false;
+        tu_end_lo_ = tu_end_hi_ = 0;
         for (LexResult::HostAttr& h : lx_.host_attrs) h.at = u32(h.at + (h.at > after ? by : 0));
         if (prog_end_ > after) prog_end_ = usize(isize(prog_end_) + by);
     }

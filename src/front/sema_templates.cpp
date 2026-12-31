@@ -1833,7 +1833,15 @@ TemplateDef* Parser::abbreviated_template(usize paren) {
     int d = 0;
     for (; !paren; ++k) {
         Tok kd = toks_[k].kind;
-        if (kd == Tok::Eof || ((kd == Tok::Semi || kd == Tok::LBrace || kd == Tok::Assign) && d == 0)) return none();
+        if (kd == Tok::Eof || kd == Tok::Semi || kd == Tok::RBrace
+            || ((kd == Tok::LBrace || kd == Tok::Assign) && d == 0))
+            return none();
+        if (kd == Tok::LBrack || (d > 0 && opens(kd))) {
+            usize nxt = skip_group(toks_, k);
+            if (nxt <= k || toks_[nxt].kind == Tok::Eof) return none();
+            k = nxt - 1;
+            continue;
+        }
         if (kd == Tok::Ident && d == 0 && toks_[k].sym == S_operator) {
             usize j = k + 1;
             if (toks_[j].kind == Tok::LParen && toks_[j + 1].kind == Tok::RParen) j += 2;
@@ -1849,13 +1857,13 @@ TemplateDef* Parser::abbreviated_template(usize paren) {
         else if (kd == Tok::Gt && d > 0) --d;
         else if (kd == Tok::Shr && d >= 2)
             d -= 2;
-        if (kd == Tok::LParen && d == 0 && k > pos_ && toks_[k - 1].kind == Tok::Ident) {
-            if (u32 w = toks_[k - 1].sym; w != S_decltype && w != S_explicit) break;
-            int p = 0;
-            for (; toks_[k].kind != Tok::Eof; ++k) {
-                if (toks_[k].kind == Tok::LParen) ++p;
-                if (toks_[k].kind == Tok::RParen && --p == 0) break;
+        if (kd == Tok::LParen && d == 0) {
+            if (k > pos_ && toks_[k - 1].kind == Tok::Ident) {
+                if (u32 w = toks_[k - 1].sym; w != S_decltype && w != S_explicit && w != S_requires) break;
             }
+            usize nxt = skip_group(toks_, k);
+            if (nxt <= k || toks_[nxt].kind == Tok::Eof) return none();
+            k = nxt - 1;
         }
     }
     for (usize j = k, dd = 0;; ++j) {
@@ -12050,8 +12058,10 @@ usize Parser::append_tokens(const Vec<Token>& tk, Token end) {
     toks_.push_back(end);
     link_brackets(&toks_[start], toks_.size() - start);
     if (copied_attrs_.first == &tk)
-        for (LexResult::AttrRec r : exchange(copied_attrs_, {}).second)
+        for (LexResult::AttrRec r : exchange(copied_attrs_, {}).second) {
+            if (r.fn & FnAttr::Weak) weak_attr_valid_ = false;
             r.at += u32(start), lx_.attrs.push_back(r);
+        }
     return start;
 }
 
@@ -12060,7 +12070,10 @@ void Parser::drop_synthetic(usize start, usize n) {
     for (usize k = start; k < start + n; ++k)
         if (toks_[k].kind == Tok::LBrace) return;
     toks_.resize(start);
-    while (!lx_.attrs.empty() && lx_.attrs.back().at >= start) lx_.attrs.pop_back();
+    while (!lx_.attrs.empty() && lx_.attrs.back().at >= start) {
+        if (lx_.attrs.back().fn & FnAttr::Weak) weak_attr_valid_ = false;
+        lx_.attrs.pop_back();
+    }
     peek_lim_ = 0;
     no_fold_at_.forget(start, start + n), no_pattern_at_.forget(start, start + n);
     if (trial_span_.second > start) trial_span_ = {SIZE_MAX, 0};

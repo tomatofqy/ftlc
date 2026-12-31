@@ -3128,7 +3128,7 @@ Type* Parser::array_suffix_slow(Type* base) {
         Type* q = exchange(qual_class_, nullptr);
         Override sv_cls(cur_class_, q);
         push_scope();
-        enter_class_scope(q);
+        enter_class_scope_cached(q);
         Type* r = array_suffix(base);
         pop_scope();
         qual_class_ = q;
@@ -3263,7 +3263,7 @@ Type* Parser::paren_declarator(Type* base, Type* refd, u32* name, Vec<Var*>* par
         if (qcls && !member_scope.p) {
             member_scope.p = this, member_scope.cls = exchange(cur_class_, qcls);
             push_scope();
-            enter_class_scope(qcls);
+            enter_class_scope_cached(qcls);
         }
         return inner;
     };
@@ -3997,7 +3997,7 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
         if (!cxx() || !params || !direct || !qual_class_ || !qual_class_->is_struct() || !qual_class_->sd)
             return fn_params_ahead0();
         push_scope();
-        enter_class_scope(qual_class_);
+        enter_class_scope_cached(qual_class_);
         Override sv_cls(cur_class_, cur_class_ ? cur_class_ : qual_class_);
         bool r = fn_params_ahead0();
         pop_scope();
@@ -4046,7 +4046,7 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
         Type* member_cls_sv = cur_class_;
         if (member_scope) {
             push_scope();
-            enter_class_scope(qual_class_);
+            if (!is(Tok::RParen)) enter_class_scope_cached(qual_class_);
             if (!cur_class_) cur_class_ = qual_class_;
             cur_ns_ = decl_ns_ >= 0 ? u32(decl_ns_) : qual_class_->sd->ns;
         } else if (cxx() && params && decl_ns_ >= 0 && class_body_depth_ == 0 && depth() == 0) {
@@ -4552,7 +4552,7 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
             bool ns_scope = cxx() && params && decl_ns_ >= 0 && class_body_depth_ == 0 && depth() == 0;
             push_scope();
             Type* qc = cxx() && params && qual_class_ && qual_class_->is_struct() && qual_class_->sd ? qual_class_ : nullptr;
-            if (qc) enter_class_scope(qc), cur_ns_ = decl_ns_ >= 0 ? u32(decl_ns_) : qc->sd->ns;
+            if (qc) enter_class_scope_cached(qc), cur_ns_ = decl_ns_ >= 0 ? u32(decl_ns_) : qc->sd->ns;
             else if (ns_scope) cur_ns_ = u32(decl_ns_);
             if (params)
                 for (Var* p : *params)
@@ -6335,7 +6335,7 @@ void Parser::top_level() {
     auto conversion_out_of_class = [&](Type* cls) {
         DeclSpec cds;
         push_scope();
-        enter_class_scope(cls);
+        enter_class_scope_cached(cls);
         Type* to = conversion_type_id(&cds);
         pop_scope();
         u32 name = conversion_name(to, cds);
@@ -6550,7 +6550,7 @@ void Parser::top_level() {
             }
             Type* sv_cls = cur_class_;
             push_scope();
-            enter_class_scope(cls);
+            enter_class_scope_cached(cls);
             cur_class_ = cls;
             if (!g->spec_def && cls->sd->tmpl)
                 for (const LazyStatic& ls : lazy_statics_)
@@ -7119,12 +7119,25 @@ void Parser::add_section(Var* g, u32 s) {
     prog_.section_vars.push_back({g, s - 1});
 }
 bool Parser::weak_attr_ahead() const {
-    for (const LexResult::AttrRec& r : lx_.attrs)
-        if ((r.fn & FnAttr::Weak) && r.at > pos_
-            && none_of(toks_.begin() + pos_, toks_.begin() + r.at,
-                                    [&](const Token& t) { return t.kind == Tok::Ident && t.sym == sym_tu_end_; }))
-            return true;
-    return false;
+    if (!weak_attr_valid_) {
+        weak_attr_at_.clear();
+        for (const LexResult::AttrRec& r : lx_.attrs)
+            if (r.fn & FnAttr::Weak) weak_attr_at_.push_back(r.at);
+        std::ranges::sort(weak_attr_at_);
+        weak_attr_valid_ = true;
+    }
+    if (weak_attr_at_.empty()) return false;
+    auto it = std::ranges::upper_bound(weak_attr_at_, u32(pos_));
+    if (it == weak_attr_at_.end()) return false;
+    if (!(pos_ >= tu_end_lo_ && pos_ < tu_end_hi_)) {
+        usize k = pos_;
+        while (k < toks_.size() && toks_[k].kind != Tok::Eof
+               && !(toks_[k].kind == Tok::Ident && toks_[k].sym == sym_tu_end_))
+            ++k;
+        tu_end_lo_ = pos_;
+        tu_end_hi_ = k;
+    }
+    return *it < tu_end_hi_;
 }
 
 static void clear_initializer(Var* g) {

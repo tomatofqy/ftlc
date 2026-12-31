@@ -638,7 +638,7 @@ class Lowerer {
         }
         diag_finish();
     }
-    static void report_one_undefined(Program& prog, Func* g, Func* user, const Vec<String>* units) {
+    static void report_one_undefined(Program& prog, Func* g, Func* user, const Vec<String>* units, u32& suggests) {
         if (diag_error_limit_reached()) return;
         String sig = Types::signature(g, true);
         StringView name = interner().name(g->name);
@@ -654,7 +654,8 @@ class Lowerer {
         for (Func* f : prog.funcs)
             if (f != g && f->body && !f->runtime && f->name == g->name && (!best || dist(f) < dist(best)))
                 best = f;
-        if (!best) {
+        if (!best && suggests < 20) {
+            ++suggests;
             Suggester sg(name.data(), name.size());
             for (Func* f : prog.funcs)
                 if (f->body && !f->runtime && f->loc.line && !f->dispatch_of()) {
@@ -3520,7 +3521,8 @@ class Lowerer {
 Module lower(Program& prog, const LowerOptions& opts) { return Lowerer::run(prog, opts); }
 
 void report_undefined(Program& prog, const Vec<UndefinedUse>& undefined, const Vec<String>* units) {
-    for (const UndefinedUse& u : undefined) Lowerer::report_one_undefined(prog, u.fn, u.user, units);
+    u32 suggests = 0;
+    for (const UndefinedUse& u : undefined) Lowerer::report_one_undefined(prog, u.fn, u.user, units, suggests);
     diag_finish();
 }
 
