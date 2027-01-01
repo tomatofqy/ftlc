@@ -20,6 +20,8 @@ constexpr u64 parallel_quantum = u64{4000000};
 constexpr u64 thread_cutoff = u64{50000000}, small_program_work = u64{200000};
 u64 min_parallel_work();
 void state_program(u64 work);
+bool program_is_small();
+void set_program_small(bool v);
 bool small_unit_rule(u64 work);
 struct LoopStats {
     u64 loops = 0, threaded = 0, work = 0, took = 0;

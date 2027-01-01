@@ -304,20 +304,27 @@ class FuncAlloc {
     void find_loops(Vec<Block*>& headers, Vec<Vec<Block*>>& bodies) {
         usize nb = f_.blocks.size();
         Vec<i32> header_idx(nb, -1);
-        Vec<u8> seen(nb, 0);
+        Vec<Vec<Block*>> latches;
         for (Block* b : f_.blocks)
             for (Block* h : b->succs) {
                 if (h->loop_depth == 0 || !dom(h, b)) continue;
-                if (header_idx[h->id] < 0) {
-                    header_idx[h->id] = i32(headers.size());
+                i32 idx = header_idx[h->id];
+                if (idx < 0) {
+                    idx = i32(headers.size());
+                    header_idx[h->id] = idx;
                     headers.push_back(h);
                     bodies.push_back({h});
+                    latches.push_back({});
                 }
-                Vec<Block*>& body = bodies[header_idx[h->id]];
-                for (Block* x : body) seen[x->id] = 1;
-                loop_body({b}, body, seen);
-                for (Block* x : body) seen[x->id] = 0;
+                latches[usize(idx)].push_back(b);
             }
+        Vec<u8> seen(nb, 0);
+        for (usize li = 0; li < headers.size(); ++li) {
+            Vec<Block*>& body = bodies[li];
+            seen[headers[li]->id] = 1;
+            loop_body(latches[li], body, seen);
+            for (Block* x : body) seen[x->id] = 0;
+        }
     }
 
     Vec<i32> outer_of_;
@@ -406,8 +413,13 @@ class FuncAlloc {
         Vec<i32> enclosing(n, -1);
         Vec<f32> use_w(n, 0);
         Vec<u32> in_stamp(nb, 0);
+        Vec<u16> split_count(n, 0);
+        const bool filter_spilled = headers.size() > 64;
+        const u16 max_var_splits = filter_spilled ? 16 : 32;
+        constexpr usize max_total_splits = 4096;
         u32 gen = 0;
         for (usize li : order) {
+            if (intervals_.size() - first_child >= max_total_splits) break;
             Block* h = headers[li];
             const Vec<Block*>& body = bodies[li];
             if (h == f_.blocks[0]) continue;
@@ -418,9 +430,11 @@ class FuncAlloc {
                 ok = ok && !t().table_touch(p)
                     && (in_stamp[p->id] == gen || p->succs.size() == 1 || h->preds.size() == 1);
             if (!ok) continue;
+            bool loop_has_spill = !filter_spilled;
             auto use = [&](Inst* o, f32 bw) {
                 if (used_stamp[o->id] != gen) used_stamp[o->id] = gen, use_w[o->id] = 0;
                 use_w[o->id] += bw;
+                if (!loop_has_spill && loc_[o->id] < 0 && loc_[o->id] != no_loc) loop_has_spill = true;
             };
             for (Block* x : body) {
                 f32 bw = weight_of(x);
@@ -435,6 +449,12 @@ class FuncAlloc {
                     }
                     use(i, 0);
                 }
+            }
+            if (!loop_has_spill) {
+                for_each_live_in(h, [&](usize v) {
+                    if (v < n && loc_[v] < 0 && loc_[v] != no_loc) loop_has_spill = true;
+                });
+                if (!loop_has_spill) continue;
             }
             for (i32 sl : block_regions_[h->id])
                 for (auto& [v, c] : region_children_[sl]) {
@@ -452,6 +472,7 @@ class FuncAlloc {
             }
             for_each_live_in(h, [&](usize v) {
                 if (v >= n || (cover_stamp[v] == gen && enclosing[v] < 0)) return;
+                if (split_count[v] >= max_var_splits || intervals_.size() - first_child >= max_total_splits) return;
                 if (!intervals_[v].allowed || intervals_[v].empty() || !inst_of_[v]) return;
                 if (inst_of_[v]->block && in_stamp[inst_of_[v]->block->id] == gen) return;
                 if (cover_stamp[v] == gen && used_stamp[v] == gen) {
@@ -459,6 +480,7 @@ class FuncAlloc {
                     if (use_w[v] <= w) return;
                     i32 c = cut_child(e, lr, use_w[v] - w, true);
                     if (c < 0) return;
+                    ++split_count[v];
                     outer_of_.resize(intervals_.size(), -1);
                     outer_of_[c] = i32(e);
                     children.push_back({static_cast<i32>(v), c});
@@ -467,6 +489,7 @@ class FuncAlloc {
                 if (cover_stamp[v] == gen) {
                     i32 c = cut_child(v, lr, w);
                     if (c < 0) return;
+                    ++split_count[v];
                     outer_of_.resize(intervals_.size(), -1);
                     for (i32 o = enclosing[v]; o >= 0 && intervals_[o].dormant;
                          o = outer_of_[o]) {
@@ -482,11 +505,13 @@ class FuncAlloc {
                     if (use_w[v] <= 0) return;
                     i32 c = cut_child(v, lr, use_w[v], true);
                     if (c < 0) return;
+                    ++split_count[v];
                     children.push_back({static_cast<i32>(v), c});
                     return;
                 }
                 i32 c = cut_child(v, lr, w);
                 if (c < 0) return;
+                ++split_count[v];
                 join_groups(intervals_, i32(v), c);
                 children.push_back({static_cast<i32>(v), c});
             });
@@ -516,6 +541,17 @@ class FuncAlloc {
         Vec<Vec<Block*>>& bodies = loop_bodies_;
         if (!loops_found_) headers.clear(), bodies.clear(), find_loops(headers, bodies), loops_found_ = true;
         if (headers.empty()) return false;
+        Vec<u32> dom_head(nb + 1, 0);
+        for (Block* b : f_.blocks)
+            if (b->idom && b->idom != b) ++dom_head[usize(b->idom->id) + 1];
+        for (usize i = 1; i <= nb; ++i) dom_head[i] += dom_head[i - 1];
+        Vec<Block*> dom_kids(dom_head[nb], nullptr);
+        {
+            Vec<u32> cur = dom_head;
+            for (Block* b : f_.blocks)
+                if (b->idom && b->idom != b) dom_kids[cur[usize(b->idom->id)]++] = b;
+        }
+        Vec<Block*> dfs_stk;
         Vec<u8> in_body(nb, 0), in_region(nb, 0);
         auto cold = [&](Block* b) { return loop_freq(b) <= 0.2f; };
         usize first_child = intervals_.size();
@@ -540,8 +576,16 @@ class FuncAlloc {
                 if (d == h || d->preds.size() != 1 || in_region[d->id] || t().table_touch(d->preds[0])) continue;
                 if (seed[c->id] == 2 && loop_freq(d) > 0.5f) continue;
                 Vec<Block*> region;
-                for (Block* x : bodies[li])
-                    if (dom(d, x)) region.push_back(x);
+                dfs_stk.clear();
+                dfs_stk.push_back(d);
+                while (!dfs_stk.empty()) {
+                    Block* x = take_back(dfs_stk);
+                    if (in_body[x->id]) region.push_back(x);
+                    for (u32 ei = dom_head[usize(x->id)], ee = dom_head[usize(x->id) + 1]; ei < ee; ++ei)
+                        dfs_stk.push_back(dom_kids[ei]);
+                }
+                if (region.size() > 1)
+                    std::ranges::sort(region, {}, [](const Block* b) { return b->id; });
                 for (Block* x : region) in_region[x->id] = 2;
                 bool ok = movable_exits(region, [&](const Block* y) { return in_region[y->id] == 2; });
                 for (Block* x : region) in_region[x->id] = 1;

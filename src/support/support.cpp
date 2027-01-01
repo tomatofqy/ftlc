@@ -433,6 +433,8 @@ static const char* min_parallel_work_env() {
 static Atomic<u64> stated_work{0};
 static bool small_program = false;
 void state_program(u64 work) { small_program = work < small_program_work && !min_parallel_work_env(); }
+bool program_is_small() { return small_program; }
+void set_program_small(bool v) { small_program = v && !min_parallel_work_env(); }
 bool small_unit_rule(u64 work) {
     return !min_parallel_work_env() && !small_program
         && stated_work.fetch_add(work, std::memory_order_relaxed) + work < thread_cutoff;
@@ -703,12 +705,16 @@ static int open_file_number(StringView path) {
             return std::atoi(path.data() + dir.size());
     return -1;
 }
-void write_output_file(const char* path, InitList<StringView> parts, bool executable) {
-    if (output_copy)
-        for (StringView p : parts) output_copy->append(p);
+void write_output_file(const char* path, const StringView* parts, usize count, bool executable) {
+    if (output_copy) {
+        usize total = output_copy->size();
+        for (usize i = 0; i < count; ++i) total += parts[i].size();
+        output_copy->reserve(total);
+        for (usize i = 0; i < count; ++i) output_copy->append(parts[i]);
+    }
     auto put_all = [&](int fd) {
-        for (StringView p : parts)
-            if (int e = write_all(fd, p)) return e;
+        for (usize i = 0; i < count; ++i)
+            if (int e = write_all(fd, parts[i])) return e;
         return 0;
     };
     struct stat st;

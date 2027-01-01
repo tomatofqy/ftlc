@@ -191,7 +191,13 @@ template <class T, class... Ts>
         if (fmt.is_printf) fatal_printf(fmt.text, a, as...);
     fatal_fmt(nullptr, fmt.text, {FmtArg(a), FmtArg(as)...});
 }
-void write_output_file(const char* path, std::initializer_list<StringView> parts, bool executable);
+void write_output_file(const char* path, const StringView* parts, usize count, bool executable);
+inline void write_output_file(const char* path, std::initializer_list<StringView> parts, bool executable) {
+    write_output_file(path, parts.begin(), parts.size(), executable);
+}
+inline void write_output_file(const char* path, const Vec<StringView>& parts, bool executable) {
+    write_output_file(path, parts.data(), parts.size(), executable);
+}
 String current_dir();
 extern String* output_copy;
 bool read_regular_file(const String& path, String& out, int open_flags = 0, bool any_kind = false);

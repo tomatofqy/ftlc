@@ -305,31 +305,56 @@ inline bool lookup(const Config& c, const Hash128& m, Result& out) {
 
 constexpr StringView pack_magic = "FTLC-P1\n";
 
-template <class Code>
-String encode_pack(const Vec<Code>& funcs) {
-    String out(pack_magic);
+template <class Code, class Keep>
+String encode_pack_if(const Vec<Code>& funcs, Keep keep) {
     u64 n = 0;
-    for (const Code& c : funcs) n += !c.code.empty() || !c.reused.empty();
+    usize total = pack_magic.size() + 8 + 16;
+    for (const Code& c : funcs) {
+        if ((c.code.empty() && c.reused.empty()) || !keep(c)) continue;
+        ++n;
+        total += 16 + 16 + (c.code.empty() ? c.reused.size() : c.code.size());
+    }
+    String out;
+    out.reserve(total);
+    out.append(pack_magic);
     put_u64(out, n);
-    for (const Code& c : funcs)
-        if (!c.code.empty() || !c.reused.empty()) put_field(out, c.key), put_field(out, c.code.empty() ? c.reused : c.code);
+    char kbuf[16];
+    for (const Code& c : funcs) {
+        if ((c.code.empty() && c.reused.empty()) || !keep(c)) continue;
+        std::memcpy(kbuf, &c.key.lo, 8);
+        std::memcpy(kbuf + 8, &c.key.hi, 8);
+        put_field(out, StringView(kbuf, 16));
+        put_field(out, c.code.empty() ? c.reused : c.code);
+    }
     seal(out);
     return out;
 }
 
-inline bool decode_pack(StringView data, UnorderedMap<String, StringView>& out) {
+template <class Code>
+String encode_pack(const Vec<Code>& funcs) {
+    return encode_pack_if(funcs, [](const Code&) { return true; });
+}
+
+template <class PackMap>
+inline bool decode_pack(StringView data, PackMap& out) {
     StringView body;
     if (!unseal(data, pack_magic, body)) return false;
     Reader rd{body};
     u64 n = rd.u();
+    if (!rd.ok) return false;
+    if (n > 0 && n <= body.size() / 16) out.reserve(out.count + usize(n) + 16);
     for (u64 k = 0; rd.ok && k < n; ++k) {
         StringView key = rd.field(), code = rd.field();
-        if (rd.ok) out.emplace(String(key), code);
+        if (!rd.ok || key.size() != 16) return false;
+        Hash128 h;
+        std::memcpy(&h.lo, key.data(), 8);
+        std::memcpy(&h.hi, key.data() + 8, 8);
+        out.insert(h, code);
     }
     return rd.ok && rd.in.empty();
 }
 
-inline u64 pack_cap(const Config& c) { return c.max_bytes / 8; }
+inline u64 pack_cap(const Config& c) { return c.max_bytes / 2; }
 
 template <class F>
 void for_each_entry(const Config& c, F fn) {

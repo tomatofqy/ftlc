@@ -123,7 +123,7 @@ struct Image {
     u64 fold_hash_ = 0;
     Function* fold_into(Function* f, const FuncCode& fc, const Vec<i32>& pooled) {
         fold_words_.resize(fold_from_);
-        if (link.debug || link.symbols || !f->fnptr_table.empty() || f->align > 16 || !fc.asm_calls.empty()
+        if (!optimize || link.debug || link.symbols || !f->fnptr_table.empty() || f->align > 16 || !fc.asm_calls.empty()
             || f->external_export)
             return nullptr;
         u64 h = 0;
@@ -140,9 +140,13 @@ struct Image {
             put(u64(r.is_string) | u64(r.tls) << 1 | u64(r.pool || r.local) << 2 | u64(r.code) << 3 | u64(r.rel) << 4
                 | u64(r.got) << 5);
         }
+        const bool any_folded = !folded.empty();
         for (const CallFix& c : fc.calls) {
-            auto it = folded.find(c.target);
-            put(c.at), put(c.target == f ? 0 : reinterpret_cast<u64>(it == folded.end() ? c.target : it->second));
+            Function* tgt = c.target;
+            if (any_folded) {
+                if (auto it = folded.find(tgt); it != folded.end()) tgt = it->second;
+            }
+            put(c.at), put(c.target == f ? 0 : reinterpret_cast<u64>(tgt));
             put(c.table);
         }
         fold_hash_ = h;
@@ -163,6 +167,7 @@ struct Image {
     UnorderedMap<const Function*, Function*> folded;
     UnorderedMap<StringView, i32> string_firsts;
     Vec<i32> first_of_;
+    Vec<i32> pooled_tmp_;
     i32 first_string(i32 i) {
         auto k = usize(i);
         if (first_of_.size() <= k) first_of_.resize(mod->strings.size(), -1);
@@ -172,9 +177,9 @@ struct Image {
     }
 
     void append(Function* f, FuncCode& fc) {
-        Vec<i32> pooled;
-        for (PoolReq r : fc.pool) pooled.push_back(pool_global(r));
-        if (Function* same = fold_into(f, fc, pooled)) {
+        pooled_tmp_.clear();
+        for (PoolReq r : fc.pool) pooled_tmp_.push_back(pool_global(r));
+        if (Function* same = fold_into(f, fc, pooled_tmp_)) {
             f->text_pos = same->text_pos;
             return;
         }
@@ -188,8 +193,10 @@ struct Image {
         }
         usize base = a.pos();
         f->text_pos = i64(base + fc.entry);
-        a.code.resize(base + fc.a.code.size());
-        if (!fc.a.code.empty()) std::memcpy(a.code.data() + base, fc.a.code.data(), fc.a.code.size());
+        if (usize sz = fc.a.code.size()) {
+            std::memcpy(a.code.tail(sz), fc.a.code.data(), sz);
+            a.code.commit(sz);
+        }
         if (usize words = fold_words_.size() - fold_from_) {
             folds.emplace(fold_hash_, CodeTwin{f, base, u32(fold_from_), u32(words)});
             fold_from_ = fold_words_.size();
@@ -203,7 +210,7 @@ struct Image {
                     continue;
                 }
             }
-            if (r.pool) r.index = pooled[r.index], r.pool = false;
+            if (r.pool) r.index = pooled_tmp_[r.index], r.pool = false;
             if (r.local) r.index = f->local_const_globals[r.index], r.local = false;
             add_abs(r);
         }
@@ -8934,7 +8941,7 @@ void key_global(KeyWords& h, const Module& m, i64 g, bool bytes, const CodeRefs*
     key_name(h, dot + 1 < x.name.size() && dot && dot != StringView::npos && x.name[dot] == '.' ? StringView(x.name).substr(0, dot) : StringView(x.name));
     if (bytes) key_bytes(h, x.data);
     key_u64(h, u64(x.size) | u64(x.align) << 32);
-    key_u64(h, u64(x.zero) | u64(x.tls) << 1);
+    key_u64(h, u64(x.zero) | u64(x.tls) << 1 | u64(x.external_import) << 2 | u64(x.external_export) << 3);
     if (bytes) {
         key_u64(h, x.relocs.size());
         for (const Global::Reloc& r : x.relocs) {
@@ -8957,7 +8964,8 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
     h.w.clear();
     h.field("ftlc function code 7").field(salt);
     key_u64(h, (o.isa & (Avx | Bmi | Bmi2 | Lzcnt)) | prefetchw_bit(m, f));
-    key_u64(h, u64(o.optimize) | u64(o.stack_protector) << 5 | u64(o.frame_pointer) << 9 | u64(o.pie) << 10);
+    key_u64(h, u64(o.optimize) | u64(o.stack_protector) << 5 | u64(o.frame_pointer) << 9 | u64(o.pie) << 10
+                   | u64(o.elf_object) << 11 | u64(o.shared_lib) << 12);
     key_u64(h, u64(m.avx2) | u64(m.zmm) << 1 | u64(m.popcnt) << 2 | u64(m.fma) << 3 | u64(m.avx512) << 4
                    | u64(m.null_checks) << 5 | u64(m.optimize_size) << 6);
     if (f.raises_isa) key_u64(h, f.target_isa);
@@ -9004,6 +9012,7 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
                         key_name(h, c.name);
                         key_u64(h, u64(c.attrs) | u64(c.reg_ret) << 16 | u64(c.is_runtime) << 17
                                        | u64(c.fnptr_table.size()) << 18
+                                       | u64(c.external_import) << 62
                                        | u64(c.fnptr_unchecked) << 63);
                         if constexpr (exact) key_u64(h, u64(u8(c.dispatch_arg)));
                     }
@@ -9169,9 +9178,10 @@ struct MemoPending {
     StringView stored;
     Hash128 stored_key;
     String owned;
-    String pack_key;
-    bool from_pack = false;
+    Hash128 pack_key;
     Vec<Function*> mem;
+    bool has_pack_key = false;
+    bool from_pack = false;
 };
 
 static CodeRefs memo_refs_mem(const MemoPending& p) {
@@ -9200,7 +9210,8 @@ static void key_callee_facts(KeyWords& h, const Function& c) {
     key_u64(h, u64(c.ret_bool) | u64(c.vec_alloc) << 1 | u64(c.calls_vec_alloc) << 2 | u64(c.user_body) << 3
                    | u64(c.undefined) << 4 | u64(c.tmpl_inst) << 5 | u64(c.naked_asm) << 6 | u64(c.fnptr_thunk) << 7
                    | u64(c.fnptr_unchecked) << 8 | u64(c.may_div) << 9 | u64(c.stack_vectors) << 10
-                   | u64(c.calls_setjmp) << 11 | u64(c.dispatch_targets) << 16 | u64(c.sret_size) << 32);
+                   | u64(c.calls_setjmp) << 11 | u64(c.external_import) << 12 | u64(c.external_export) << 13
+                   | u64(c.c_linkage) << 14 | u64(c.dispatch_targets) << 16 | u64(c.sret_size) << 32);
     key_bytes(h, c.restrict_params);
     key_bytes(h, c.deref_params);
     key_bytes(h, c.params);
@@ -9232,14 +9243,15 @@ static void key_reached_globals(KeyWords& h, const Module& m, const CodeRefs& re
 bool Executable::memo(IR::Function& f, int level) {
     FuncMemo* fm = func_memo;
     FuncCodeCache* cc = func_code_cache;
-    if (level <= 0) cc = nullptr;
+    bool use_rtmemo = !opts_.elf_object && fm && fm->image;
+    bool use_rec = !opts_.elf_object && fm && !fm->record.empty();
     bool disk = fm && !fm->disk.empty(), all = disk || cc;
-    if (!fm || !(fm->image || !fm->record.empty() || all) || opts_.debug || opts_.symbols
+    if (!fm || !(use_rtmemo || use_rec || all) || opts_.debug || opts_.symbols
         || (!f.c_runtime && (!all || has_musttail(f))) || f.profiled || !f.local_consts.empty() || f.naked_asm
         || (m_->asm_fixes && m_->asm_fixes->contains(&f)))
         return false;
     u64 name = memo_name(f, level);
-    if (!all && fm->record.empty() && !std::binary_search(rtmemo_names, rtmemo_names + rtmemo_name_count, name)) return false;
+    if (!all && !use_rec && !std::binary_search(rtmemo_names, rtmemo_names + rtmemo_name_count, name)) return false;
     const Module& m = *m_;
     auto* p = new MemoPending;
     p->name = name;
@@ -9299,34 +9311,37 @@ bool Executable::memo(IR::Function& f, int level) {
         if (exact) p->stored_key = {};
         return true;
     };
-    if (!make_key(!f.c_runtime)) return delete p, false;
-    for (Hash128 k : {p->key, p->key_mem}) {
-        const RtMemoEntry* end = rtmemo_entries + rtmemo_count;
-        const RtMemoEntry* e = std::lower_bound(rtmemo_entries, end, k, [](const RtMemoEntry& x, Hash128 k) {
-            return x.hi != k.hi ? x.hi < k.hi : x.lo < k.lo;
-        });
-        if (fm->image && e != end && e->lo == k.lo && e->hi == k.hi) {
-            StringView bytes(rtmemo_bytes + e->at, e->size);
-            auto* out = new FuncCode;
-            CodeRefs mem = k == p->key_mem && !p->mem.empty() ? memo_refs_mem(*p) : CodeRefs();
-            if (!decode_code(bytes, k == p->key_mem && !p->mem.empty() ? mem : p->refs, *out)) {
-                delete out;
-            } else if (!fm->verify) {
-                ++fm->hits;
-                out->code_hash =
-                    std::hash<StringView>{}({reinterpret_cast<const char*>(out->a.code.data()), out->a.code.size()});
-                f.code = out;
-                delete p;
-                return true;
-            } else {
-                delete out;
-                p->stored = bytes, p->stored_key = k;
-                break;
+    const bool rt_try = (use_rtmemo || use_rec) && f.c_runtime;
+    if (!make_key(!rt_try)) return delete p, false;
+    if (use_rtmemo) {
+        for (Hash128 k : {p->key, p->key_mem}) {
+            const RtMemoEntry* end = rtmemo_entries + rtmemo_count;
+            const RtMemoEntry* e = std::lower_bound(rtmemo_entries, end, k, [](const RtMemoEntry& x, Hash128 k) {
+                return x.hi != k.hi ? x.hi < k.hi : x.lo < k.lo;
+            });
+            if (e != end && e->lo == k.lo && e->hi == k.hi) {
+                StringView bytes(rtmemo_bytes + e->at, e->size);
+                auto* out = new FuncCode;
+                CodeRefs mem = k == p->key_mem && !p->mem.empty() ? memo_refs_mem(*p) : CodeRefs();
+                if (!decode_code(bytes, k == p->key_mem && !p->mem.empty() ? mem : p->refs, *out)) {
+                    delete out;
+                } else if (!fm->verify) {
+                    ++fm->hits;
+                    out->code_hash =
+                        std::hash<StringView>{}({reinterpret_cast<const char*>(out->a.code.data()), out->a.code.size()});
+                    f.code = out;
+                    delete p;
+                    return true;
+                } else {
+                    delete out;
+                    p->stored = bytes, p->stored_key = k;
+                    break;
+                }
             }
+            if (level <= 0 || p->key_mem == p->key) break;
         }
-        if (level <= 0 || p->key_mem == p->key) break;
     }
-    if (all && f.c_runtime && !make_key(true)) return delete p, false;
+    if (all && rt_try && !make_key(true)) return delete p, false;
     if (disk) {
         p->owned = read_memo_file(fm->disk + p->key.hex());
         auto* out = p->owned.empty() ? nullptr : new FuncCode;
@@ -9345,26 +9360,24 @@ bool Executable::memo(IR::Function& f, int level) {
         }
     }
     if (cc && p->stored.empty()) {
-        Hash128 k = Hasher().add(cc->salt).add_u64(p->key.lo).add_u64(p->key.hi).finish();
-        p->pack_key.assign(16, '\0');
-        std::memcpy(p->pack_key.data(), &k.lo, 8);
-        std::memcpy(p->pack_key.data() + 8, &k.hi, 8);
-        auto it = cc->old.find(p->pack_key);
-        auto* out = it == cc->old.end() ? nullptr : new FuncCode;
-        if (out && !decode_code(it->second, p->refs, *out)) {
+        p->pack_key = Hasher().add(cc->salt).add_u64(p->key.lo).add_u64(p->key.hi).finish();
+        p->has_pack_key = true;
+        StringView hit;
+        auto* out = cc->old.find(p->pack_key, hit) ? new FuncCode : nullptr;
+        if (out && !decode_code(hit, p->refs, *out)) {
             delete out;
         } else if (out && !cc->verify) {
             ++cc->hits;
             out->code_hash
                 = std::hash<StringView>{}({reinterpret_cast<const char*>(out->a.code.data()), out->a.code.size()});
-            out->cached = {std::move(p->pack_key), {}, it->second};
+            out->cached = {p->pack_key, {}, hit};
             f.code = out;
             delete p;
             return true;
         } else if (out) {
             ++cc->hits;
             delete out;
-            p->stored = it->second, p->from_pack = true;
+            p->stored = hit, p->from_pack = true;
         }
     }
     if (!all && fm->record.empty() && p->stored.empty()) return delete p, false;
@@ -9399,11 +9412,8 @@ static void code_of(Function& f, const Module& m, const CodegenOptions& opts, Fu
         return generate(&f, m, opts, out);
     CodeRefs refs;
     Hash128 h = code_key(f, m, opts, c->salt, refs);
-    String key(16, '\0');
-    std::memcpy(key.data(), &h.lo, 8);
-    std::memcpy(key.data() + 8, &h.hi, 8);
-    auto it = c->old.find(key);
-    if (it != c->old.end() && decode_code(it->second, refs, out)) {
+    StringView hit;
+    if (c->old.find(h, hit) && decode_code(hit, refs, out)) {
         ++c->hits;
         if (c->verify) {
             FuncCode fresh;
@@ -9417,13 +9427,13 @@ static void code_of(Function& f, const Module& m, const CodegenOptions& opts, Fu
                       f.name.c_str(), was.size(), now.size(), at);
             }
         }
-        out.cached = {std::move(key), {}, it->second};
+        out.cached = {h, {}, hit};
         return;
     }
     out = FuncCode();
     ++c->misses;
     generate(&f, m, opts, out);
-    out.cached = {std::move(key), encode_code(out, refs), {}};
+    out.cached = {h, encode_code(out, refs), {}};
 }
 
 void Executable::take(IR::Function& f) {
@@ -9432,11 +9442,13 @@ void Executable::take(IR::Function& f) {
     f.code = code;
     const bool ran = f.profiled && f.blocks[0]->count, never = f.profiled && !ran;
     auto* p = static_cast<MemoPending*>(f.memo);
-    if (p && !p->pack_key.empty()) {
-        ++func_code_cache->misses;
+    if (p && p->has_pack_key) {
+        if (!p->from_pack) ++func_code_cache->misses;
         generate(&f, *m_, opts_, out);
         bool keep = f.local_consts.empty() && !f.asm_impossible_at;
-        out.cached = {std::move(p->pack_key), keep ? encode_code(out, p->refs) : String(), {}};
+        out.cached = p->from_pack
+            ? FuncCodeCache::Code{p->pack_key, {}, p->stored}
+            : FuncCodeCache::Code{p->pack_key, keep ? encode_code(out, p->refs) : String(), {}};
     } else {
         code_of(f, *m_, opts_, out);
     }
@@ -9489,6 +9501,10 @@ void Executable::write(const char* path) {
     img.a.code.reserve(code);
     prefault(img.a.code.data() + img.a.code.size(), img.a.code.capacity() - img.a.code.size());
     img.link.relocs.reserve(relocs);
+    if (opts_.optimize && !opts_.debug && !opts_.symbols) {
+        img.folds.reserve(m.funcs.size() + 64);
+        img.fold_words_.reserve(relocs * 4 + m.funcs.size() * 4 + 64);
+    }
     if (!opts_.elf_object) emit_start(img, m, opts_.stack_protector != 0);
     img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
     img.link.symbols = opts_.symbols;
@@ -9503,11 +9519,119 @@ void Executable::write(const char* path) {
         order = m.funcs;
         std::stable_partition(order.begin(), order.end(), [&](const Function* f) { return code_of(f).ran; });
     }
-    for (Function* f : ran_ ? order : m.funcs) {
-        img.append(f, code_of(f));
-        if (func_code_cache) func_code_cache->fresh.push_back(std::move(code_of(f).cached));
-        delete &code_of(f);
-        f->code = nullptr;
+    const Vec<Function*>& flist = ran_ ? order : m.funcs;
+    if (func_code_cache) func_code_cache->fresh.reserve(func_code_cache->fresh.size() + flist.size());
+    Vec<FuncCode*> dead;
+    if (!skip_teardown) dead.reserve(flist.size());
+    if (!opts_.optimize && !opts_.debug && !opts_.symbols && flist.size() >= 256) {
+        struct Plan {
+            FuncCode* fc;
+            usize pad_from, table_at, code_at, reloc_at, pool_at;
+        };
+        Vec<Plan> plans(flist.size());
+        Vec<i32> all_pooled;
+        usize pos = img.a.pos();
+        usize rpos = img.link.relocs.size();
+        for (usize i = 0; i < flist.size(); ++i) {
+            Function* f = flist[i];
+            FuncCode& fc = code_of(f);
+            usize pad_from = pos;
+            usize pool_at = all_pooled.size();
+            for (PoolReq r : fc.pool) all_pooled.push_back(img.pool_global(r));
+            usize table_at = SIZE_MAX;
+            usize nrel = 0;
+            if (!f->fnptr_table.empty()) {
+                pos = (pos + 7) & ~usize{7};
+                table_at = pos;
+                f->table_pos = i64(pos);
+                pos += f->fnptr_table.size() * 8;
+                nrel += f->fnptr_table.size();
+            }
+            const usize entry_align = fc.line_aligned ? 64 : 1;
+            if (entry_align > 1) pos = (pos + entry_align - 1) & ~(entry_align - 1);
+            if (fc.line_aligned) img.link.code_align = max<u32>(img.link.code_align, 64);
+            if (f->align > 16) {
+                while ((pos + fc.entry) % f->align) ++pos;
+                img.link.code_align = max(img.link.code_align, f->align);
+            }
+            usize code_at = pos;
+            f->text_pos = i64(code_at + fc.entry);
+            pos += fc.a.code.size();
+            for (const SymReloc& r : fc.abs)
+                if (!(r.code && r.rel)) ++nrel;
+            nrel += fc.calls.size() + fc.asm_calls.size();
+            plans[i] = {&fc, pad_from, table_at, code_at, rpos, pool_at};
+            rpos += nrel;
+            if (func_code_cache) func_code_cache->fresh.push_back(std::move(fc.cached));
+            if (!skip_teardown) dead.push_back(&fc);
+            f->code = nullptr;
+        }
+        img.a.code.reserve(pos);
+        img.a.code.commit(pos - img.a.pos());
+        img.link.relocs.resize(rpos);
+        u8* code_base = img.a.code.data();
+        Reloc* rel_base = img.link.relocs.data();
+        const bool pie = img.link.pie;
+        parallel_for(iota_order(flist.size()), max<u64>(pos * 2, work_ns * flist.size()), [&](u32 idx) {
+            Function* f = flist[idx];
+            const Plan& pl = plans[idx];
+            const FuncCode& fc = *pl.fc;
+            usize cur = pl.pad_from;
+            Reloc* rp = rel_base + pl.reloc_at;
+            if (pl.table_at != SIZE_MAX) {
+                if (pl.table_at > cur) std::memset(code_base + cur, 0xCC, pl.table_at - cur);
+                usize tbytes = f->fnptr_table.size() * 8;
+                std::memset(code_base + pl.table_at, 0, tbytes);
+                for (usize k = 0; k < f->fnptr_table.size(); ++k)
+                    *rp++ = {u32(pl.table_at + k * 8), pie ? RelocKind::FuncTable64 : RelocKind::FuncAbs32,
+                             false, -1, f->table_pos, f->fnptr_table[k]};
+                cur = pl.table_at + tbytes;
+            }
+            if (pl.code_at > cur) std::memset(code_base + cur, 0x90, pl.code_at - cur);
+            if (!fc.a.code.empty()) std::memcpy(code_base + pl.code_at, fc.a.code.data(), fc.a.code.size());
+            const i32* pooled = all_pooled.data() + pl.pool_at;
+            for (SymReloc r : fc.abs) {
+                r.at += u32(pl.code_at);
+                if (r.code) {
+                    r.addend += i64(pl.code_at);
+                    if (r.rel) {
+                        u32 d = u32(r.addend - i64(r.at) - 4);
+                        std::memcpy(code_base + r.at, &d, 4);
+                        continue;
+                    }
+                }
+                if (r.pool) r.index = pooled[r.index], r.pool = false;
+                if (r.local) r.index = f->local_const_globals[r.index], r.local = false;
+                if (r.image) [[unlikely]] {
+                    *rp++ = {r.at, r.index < 0 ? RelocKind::ImageMark : RelocKind::ImageOff32, r.is_string,
+                             max(r.index, 0), r.addend};
+                } else {
+                    RelocKind k = r.code ? RelocKind::Abs32Code
+                                : (r.tls && r.rel) ? RelocKind::GotTpOff32
+                                : r.tls  ? RelocKind::TpOff32
+                                : r.got  ? RelocKind::GotPcRel32
+                                : r.rel  ? RelocKind::Rel32
+                                         : RelocKind::Abs32;
+                    *rp++ = {r.at, k, r.is_string, r.index, r.addend};
+                }
+            }
+            for (const CallFix& c : fc.calls)
+                *rp++ = {u32(c.at + pl.code_at),
+                         !c.table ? RelocKind::CallRel32 : pie ? RelocKind::TableRel32 : RelocKind::TableAbs32,
+                         false, -1, 0, c.target};
+            for (Reloc r : fc.asm_calls) r.at += u32(pl.code_at), *rp++ = r;
+        });
+    } else {
+        for (Function* f : flist) {
+            FuncCode& fc = code_of(f);
+            img.append(f, fc);
+            if (func_code_cache) func_code_cache->fresh.push_back(std::move(fc.cached));
+            if (!skip_teardown) dead.push_back(&fc);
+            f->code = nullptr;
+        }
+    }
+    if (!skip_teardown) {
+        for (FuncCode* d : dead) delete d;
     }
     for (const auto& [address, f] : m.callbacks) {
         while (img.a.pos() % 16) img.a.byte(0xCC);

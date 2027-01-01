@@ -27,10 +27,63 @@ struct CodegenOptions {
 struct ExecutableState;
 
 struct FuncCodeCache {
+    struct PackMap {
+        struct Slot {
+            u64 lo = 0, hi = 0;
+            const char* data = nullptr;
+            u32 size = 0;
+            u32 used = 0;
+        };
+        Vec<Slot> tab;
+        usize count = 0;
+        [[nodiscard]] bool empty() const { return count == 0; }
+        void clear() { tab.clear(), count = 0; }
+        void reserve(usize n) {
+            usize cap = 64;
+            while (cap < n * 2) cap <<= 1;
+            if (cap > tab.size()) rehash(cap);
+        }
+        void rehash(usize cap) {
+            Vec<Slot> next(cap);
+            usize mask = cap - 1;
+            for (const Slot& s : tab) {
+                if (!s.used) continue;
+                usize i = usize(s.lo) & mask;
+                while (next[i].used) i = (i + 1) & mask;
+                next[i] = s;
+            }
+            tab.swap(next);
+        }
+        void insert(Hash128 k, StringView val) {
+            if ((count + 1) * 10 >= tab.size() * 7) rehash(tab.empty() ? 64 : tab.size() * 2);
+            usize mask = tab.size() - 1;
+            usize i = usize(k.lo) & mask;
+            while (tab[i].used) {
+                if (tab[i].lo == k.lo && tab[i].hi == k.hi) return;
+                i = (i + 1) & mask;
+            }
+            tab[i] = {k.lo, k.hi, val.data(), u32(val.size()), 1};
+            ++count;
+        }
+        bool find(Hash128 k, StringView& out) const {
+            if (tab.empty()) return false;
+            usize mask = tab.size() - 1;
+            usize i = usize(k.lo) & mask;
+            while (tab[i].used) {
+                if (tab[i].lo == k.lo && tab[i].hi == k.hi) {
+                    out = StringView(tab[i].data, tab[i].size);
+                    return true;
+                }
+                i = (i + 1) & mask;
+            }
+            return false;
+        }
+    };
     String salt;
-    UnorderedMap<String, StringView> old;
+    PackMap old;
     struct Code {
-        String key, code;
+        Hash128 key{};
+        String code;
         StringView reused;
     };
     Vec<Code> fresh;

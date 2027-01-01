@@ -47,6 +47,7 @@ struct NativeLinkPlan {
     Vec<String> extra_libs;
     String dynamic_linker;
     String soname;
+    String fuse_ld;
     bool disable_new_dtags = false;
     bool emit_elf_object = false;
     bool build_shared = false;

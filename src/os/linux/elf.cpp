@@ -662,13 +662,16 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
         ShCount = 20,
     };
 
-    Vec<u8> text(img.code, img.code + img.code_size);
+    // Patch img.code in-place (owned by Executable's Image buffer, discarded right after write_elf_object).
+    u8* text_ptr = img.code;
+    const usize text_size = img.code_size;
     Vec<u8> ro, relro, data, tdata;
     u64 bss_size = 0, tbss_size = 0;
     u64 ro_align = 16, relro_align = 16, data_align = 16, bss_align = 64, tls_align = 64;
 
     Vec<u64> str_off(m.strings.size(), 0);
     UnorderedMap<StringView, u64> pooled;
+    pooled.reserve(m.strings.size() + 64);
     for (usize i = 0; i < m.strings.size(); ++i) {
         if (!str_live[i]) continue;
         auto [it, fresh] = pooled.emplace(StringView(m.strings[i]), ro.size());
@@ -802,22 +805,29 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
         syms.push_back({add_str(nm), u8(0x06 /* STB_LOCAL | STT_TLS */), 0, glob_sec[i], glob_off[i], g.size});
     }
 
-    // Local function symbols for internal functions (useful for debugging/stack traces).
+    // Local function symbols for internal functions (useful for debugging/stack traces; omitted under -s/--strip).
     Vec<Pair<usize, Function*>> fs;
+    fs.reserve(m.funcs.size());
     for (Function* f : m.funcs)
         if (f->text_pos >= 0) fs.push_back({usize(f->text_pos), f});
     stable_sort(fs, [](auto& a, auto& b) { return a.first < b.first; });
-    for (usize k = 0; k < fs.size(); ++k) {
-        const Function* f = fs[k].second;
-        if (f->external_export) continue;
-        u64 sz = (k + 1 < fs.size() ? fs[k + 1].first : img.code_size) - fs[k].first;
+    if (!m.strip) {
+        syms.reserve(syms.size() + fs.size() + 64);
+        strtab.reserve(fs.size() * 48 + 4096);
         String nm;
-        append_shown_name(nm, f->name);
-        syms.push_back({add_str(nm), u8(0x02 /* STB_LOCAL | STT_FUNC */), 0, ShText, u64(f->text_pos), sz});
+        for (usize k = 0; k < fs.size(); ++k) {
+            const Function* f = fs[k].second;
+            if (f->external_export) continue;
+            u64 sz = (k + 1 < fs.size() ? fs[k + 1].first : img.code_size) - fs[k].first;
+            nm.clear();
+            append_shown_name(nm, f->name);
+            syms.push_back({add_str(nm), u8(0x02 /* STB_LOCAL | STT_FUNC */), 0, ShText, u64(f->text_pos), sz});
+        }
     }
 
     const u32 first_global = u32(syms.size());
-    UnorderedMap<String, u32> global_sym;
+    UnorderedMap<StringView, u32> global_sym;
+    global_sym.reserve(256);
 
     // Exported global functions: main + external_export C functions.
     if (img.elf_main_pos >= 0) {
@@ -828,22 +838,22 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
     for (usize k = 0; k < fs.size(); ++k) {
         const Function* f = fs[k].second;
         if (!f->external_export) continue;
-        if (global_sym.contains(f->name)) continue;
+        if (global_sym.contains(StringView(f->name))) continue;
         u64 sz = (k + 1 < fs.size() ? fs[k + 1].first : img.code_size) - fs[k].first;
         u32 idx = u32(syms.size());
         syms.push_back({add_str(f->name), u8(0x12 /* STB_GLOBAL | STT_FUNC */), 0, ShText, u64(f->text_pos), sz});
-        global_sym[f->name] = idx;
+        global_sym[StringView(f->name)] = idx;
     }
     for (usize i = 0; i < m.globals.size(); ++i) {
         const Global& g = m.globals[i];
         if (!glob_live[i] || !g.external_export || g.external_import || glob_sec[i] == 0) continue;
-        if (global_sym.contains(g.name)) continue;
+        if (global_sym.contains(StringView(g.name))) continue;
         u32 idx = u32(syms.size());
         syms.push_back({add_str(g.name), u8(0x11 /* STB_GLOBAL | STT_OBJECT */), 0, glob_sec[i], glob_off[i], g.size});
-        global_sym[g.name] = idx;
+        global_sym[StringView(g.name)] = idx;
     }
 
-    auto get_undef_sym = [&](const String& name) -> u32 {
+    auto get_undef_sym = [&](StringView name) -> u32 {
         auto [it, fresh] = global_sym.try_emplace(name, u32(syms.size()));
         if (fresh) syms.push_back({add_str(name), u8(0x10 /* STB_GLOBAL | STT_NOTYPE */), 0, 0 /* SHN_UNDEF */, 0, 0});
         return it->second;
@@ -856,6 +866,7 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
         i64 addend;
     };
     Vec<ElfRela> rela_text, rela_relro, rela_data, rela_tdata, rela_init, rela_fini;
+    rela_text.reserve(img.relocs.size() / 4 + 64);
     auto push_rela = [](Vec<ElfRela>& v, u64 off, u32 sym, u32 type, i64 add) {
         v.push_back({off, (u64{sym} << 32) | u64{type}, add});
     };
@@ -864,12 +875,12 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
     auto patch_text_i32 = [&](u32 at, i64 v) {
         if (v != i32(v)) fatal("text offset exceeds 32 bits in ELF object");
         i32 d = i32(v);
-        std::memcpy(text.data() + at, &d, 4);
+        std::memcpy(text_ptr + at, &d, 4);
     };
 
     auto zero_text_i32 = [&](u32 at) {
         u32 z = 0;
-        std::memcpy(text.data() + at, &z, 4);
+        std::memcpy(text_ptr + at, &z, 4);
     };
 
     for (const Reloc& r : img.relocs) {
@@ -891,7 +902,7 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
             case RelocKind::FuncTable64: {
                 if (r.func->text_pos < 0) fatal("internal: table entry of unemitted function '{}'", r.func->name);
                 i64 v = r.func->text_pos - r.addend;
-                std::memcpy(text.data() + r.at, &v, 8);
+                std::memcpy(text_ptr + r.at, &v, 8);
                 break;
             }
             case RelocKind::TableRel32:
@@ -981,23 +992,56 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
         push_rela(rela_fini, 0, sym_text, R_64, img.elf_fini_pos);
     }
 
-    // Assemble ELF64 ET_REL file.
-    Vec<u8> out;
-    out.resize(64, 0);
+    // Assemble ELF64 ET_REL directly as zero-copy scatter-gather chunks (avoids 300+ MB staging buffer copy).
+    String shstr(1, '\0');
+    auto shn = [&](const char* s) -> u32 {
+        u32 o = u32(shstr.size());
+        shstr += s;
+        shstr.push_back('\0');
+        return o;
+    };
+    u32 n_text = shn(".text"), n_rtext = shn(".rela.text"), n_ro = shn(".rodata");
+    u32 n_relro = shn(".data.rel.ro"), n_rrelro = shn(".rela.data.rel.ro");
+    u32 n_data = shn(".data"), n_rdata = shn(".rela.data"), n_bss = shn(".bss");
+    u32 n_tdata = shn(".tdata"), n_rtdata = shn(".rela.tdata"), n_tbss = shn(".tbss");
+    u32 n_init = shn(".init_array"), n_rinit = shn(".rela.init_array");
+    u32 n_fini = shn(".fini_array"), n_rfini = shn(".rela.fini_array");
+    u32 n_gnustack = shn(".note.GNU-stack");
+    u32 n_sym = shn(".symtab"), n_str = shn(".strtab"), n_shstr = shn(".shstrtab");
+
+    static const char zeros_buf[4096] = {};
+    u8 ehdr[64] = {};
+    Vec<StringView> chunks;
+    chunks.reserve(48);
+    u64 cur_off = 64;
+    chunks.push_back(StringView(reinterpret_cast<const char*>(ehdr), 64));
     auto align_out = [&](usize al) {
-        while (out.size() % al) out.push_back(0);
+        if (al <= 1) return;
+        usize rem = usize(cur_off % al);
+        if (!rem) return;
+        usize need = al - rem;
+        while (need > sizeof zeros_buf) {
+            chunks.push_back(StringView(zeros_buf, sizeof zeros_buf));
+            cur_off += sizeof zeros_buf;
+            need -= sizeof zeros_buf;
+        }
+        chunks.push_back(StringView(zeros_buf, need));
+        cur_off += need;
     };
     auto append_bytes = [&](const void* p, usize n, usize al) -> u64 {
         align_out(al);
-        u64 off = out.size();
-        if (n) out.insert(out.end(), static_cast<const u8*>(p), static_cast<const u8*>(p) + n);
+        u64 off = cur_off;
+        if (n) {
+            chunks.push_back(StringView(static_cast<const char*>(p), n));
+            cur_off += n;
+        }
         return off;
     };
     auto append_relas = [&](const Vec<ElfRela>& v) -> u64 {
         return append_bytes(v.data(), v.size() * sizeof(ElfRela), 8);
     };
 
-    u64 off_text = append_bytes(text.data(), text.size(), max<usize>(img.code_align, 16));
+    u64 off_text = append_bytes(text_ptr, text_size, max<usize>(img.code_align, 16));
     u64 off_ro = append_bytes(ro.data(), ro.size(), usize(ro_align));
     u64 off_relro = append_bytes(relro.data(), relro.size(), usize(relro_align));
     u64 off_data = append_bytes(data.data(), data.size(), usize(data_align));
@@ -1014,38 +1058,24 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
     static_assert(sizeof(ElfSym) == 24);
     u64 off_sym = append_bytes(syms.data(), syms.size() * sizeof(ElfSym), 8);
     u64 off_str = append_bytes(strtab.data(), strtab.size(), 1);
-
-    String shstr(1, '\0');
-    auto shn = [&](const char* s) -> u32 {
-        u32 o = u32(shstr.size());
-        shstr += s;
-        shstr.push_back('\0');
-        return o;
-    };
-    u32 n_text = shn(".text"), n_rtext = shn(".rela.text"), n_ro = shn(".rodata");
-    u32 n_relro = shn(".data.rel.ro"), n_rrelro = shn(".rela.data.rel.ro");
-    u32 n_data = shn(".data"), n_rdata = shn(".rela.data"), n_bss = shn(".bss");
-    u32 n_tdata = shn(".tdata"), n_rtdata = shn(".rela.tdata"), n_tbss = shn(".tbss");
-    u32 n_init = shn(".init_array"), n_rinit = shn(".rela.init_array");
-    u32 n_fini = shn(".fini_array"), n_rfini = shn(".rela.fini_array");
-    u32 n_gnustack = shn(".note.GNU-stack");
-    u32 n_sym = shn(".symtab"), n_str = shn(".strtab"), n_shstr = shn(".shstrtab");
     u64 off_shstr = append_bytes(shstr.data(), shstr.size(), 1);
 
     align_out(8);
-    u64 shoff = out.size();
+    u64 shoff = cur_off;
+    Vec<u8> shdrs;
+    shdrs.reserve(ShCount * 64);
     auto put_sh = [&](u32 name, u32 type, u64 flags, u64 addr, u64 off, u64 size, u32 link, u32 info, u64 align,
                       u64 entsize) {
         auto w = [&](auto v) {
             const u8* b = reinterpret_cast<const u8*>(&v);
-            out.insert(out.end(), b, b + sizeof v);
+            shdrs.insert(shdrs.end(), b, b + sizeof v);
         };
         w(name), w(type), w(flags), w(addr), w(off), w(size), w(link), w(info), w(align), w(entsize);
     };
     // 0: NULL
     put_sh(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    // 1..17
-    put_sh(n_text, 1, 6 /* AX */, 0, off_text, text.size(), 0, 0, max<u64>(img.code_align, 16), 0);
+    // 1..19
+    put_sh(n_text, 1, 6 /* AX */, 0, off_text, text_size, 0, 0, max<u64>(img.code_align, 16), 0);
     put_sh(n_rtext, 4 /* RELA */, 0x40 /* INFO_LINK */, 0, off_rtext, rela_text.size() * 24, ShSymtab, ShText, 8, 24);
     put_sh(n_ro, 1, 2 /* A */, 0, off_ro, ro.size(), 0, 0, ro_align, 0);
     put_sh(n_relro, 1, 3 /* WA */, 0, off_relro, relro.size(), 0, 0, relro_align, 0);
@@ -1064,15 +1094,16 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
     put_sh(n_sym, 2 /* SYMTAB */, 0, 0, off_sym, syms.size() * 24, ShStrtab, first_global, 8, 24);
     put_sh(n_str, 3 /* STRTAB */, 0, 0, off_str, strtab.size(), 0, 0, 1, 0);
     put_sh(n_shstr, 3 /* STRTAB */, 0, 0, off_shstr, shstr.size(), 0, 0, 1, 0);
+    chunks.push_back(StringView(reinterpret_cast<const char*>(shdrs.data()), shdrs.size()));
 
     // Fill ELF64 header.
     const u8 ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
-    std::memcpy(out.data(), ident, 16);
-    auto hdr = [&](usize at, auto... v) { ((std::memcpy(&out[at], &v, sizeof v), at += sizeof v), ...); };
+    std::memcpy(ehdr, ident, 16);
+    auto hdr = [&](usize at, auto... v) { ((std::memcpy(&ehdr[at], &v, sizeof v), at += sizeof v), ...); };
     hdr(16, u16{1 /* ET_REL */}, u16{arch_info.elf_machine}, u32{1}, u64{0}, u64{0}, shoff, u32{0});
     hdr(52, u16{64}, u16{0}, u16{0}, u16{64}, u16{ShCount}, u16{ShShstrtab});
 
-    write_output_file(path, {StringView(reinterpret_cast<const char*>(out.data()), out.size())}, false);
+    write_output_file(path, chunks, false);
 }
 #endif
 

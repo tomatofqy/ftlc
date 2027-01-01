@@ -7,7 +7,9 @@
 #include <cstring>
 #include <glob.h>
 #if defined(__linux__)
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/mman.h>
 #endif
 #include <signal.h>
 #include <sys/stat.h>
@@ -816,7 +818,7 @@ struct AcceptedOption {
 constexpr AcceptedOption accepted_f_options[] = {
     {"-flto"}, {"-flto=*"}, {"-fno-lto"}, {"-f[no-]fat-lto-objects"}, {"-fuse-linker-plugin"}, {"-f[no-]PIC"},
     {"-f[no-]pic"}, {"-f[no-]PIE"}, {"-f[no-]pie"}, {"-fvisibility=*"}, {"-fvisibility-inlines-hidden"}, {"-f[no-]keep-inline-dllexport"}, {"-fno-plt"},
-    {"-f[no-]semantic-interposition"}, {"-f[no-]function-sections"}, {"-f[no-]data-sections"}, {"-fuse-ld=*"},
+    {"-f[no-]semantic-interposition"}, {"-f[no-]function-sections"}, {"-f[no-]data-sections"},
     {"-flto-partition=*"}, {"-fno-gnu-unique"},
     {"-funroll-loops"}, {"-funroll-all-loops"}, {"-f[no-]tree-vectorize"}, {"-f[no-]tree-loop-vectorize"},
     {"-f[no-]tree-slp-vectorize"}, {"-f[no-]inline"}, {"-f[no-]inline-*"}, {"-f[no-]ipa-*"},
@@ -1121,6 +1123,7 @@ Options parse_args(int argc, char** argv) {
         }
 #if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
         else if (a == "-felf-object") o.native.emit_elf_object = true;
+        else if (a.starts_with("-fuse-ld=")) o.native.fuse_ld = a.substr(9);
 #endif
         else if (a == "-fstack-protector" || a == "-fstack-protector-strong" || a == "-fstack-protector-all"
                    || a == "-fno-stack-protector") {
@@ -2024,10 +2027,14 @@ struct Unit {
     Vec<String> headers;
     String defs, undefs;
     String ir;
-    bool c_before_c23 = false, gnu89_inline = false, zmm = false;
-    u8 contracts = 0;
+    StringView ir_view;
+    Vec<String> unit_embed_dirs;
+    u32 san_checks = 0, san_abort = 0;
     u32 quote_count = 0;
     int opt_level = 0;
+    bool san_trap = false, san_cxx20_shift = false;
+    bool c_before_c23 = false, gnu89_inline = false, zmm = false;
+    u8 contracts = 0;
     bool fresh = false;
     i8 x87_long_double = 0;
     bool cxx = true;
@@ -2037,6 +2044,7 @@ struct Unit {
     LinkFlags link;
     bool summarized = false;
     bool member = false;
+    [[nodiscard]] StringView ir_blob() const { return ir_view.empty() ? StringView(ir) : ir_view; }
 };
 
 struct LinkFlagField {
@@ -2292,7 +2300,7 @@ String serialize_unit(const Unit& u) {
     return out;
 }
 
-bool deserialize_unit(StringView in, Unit& u) {
+bool deserialize_unit(StringView in, Unit& u, bool ir_fast = false, bool defer_globals = false) {
     if (!in.starts_with("ftlc-unit 1\n")) return false;
     u.target = "x64-linux";
     in.remove_prefix(12);
@@ -2300,10 +2308,21 @@ bool deserialize_unit(StringView in, Unit& u) {
         usize sp = in.find(' '), nl = in.find('\n');
         if (sp == StringView::npos || nl == StringView::npos || sp > nl) return false;
         StringView key = in.substr(0, sp);
-        usize n = std::strtoull(String(in.substr(sp + 1, nl - sp - 1)).c_str(), nullptr, 10);
+        usize n = 0;
+        for (usize p = sp + 1; p < nl; ++p) {
+            char ch = in[p];
+            if (ch < '0' || ch > '9') return false;
+            n = n * 10 + usize(ch - '0');
+        }
         if (n >= in.size() - nl - 1) return false;
-        String v(in.substr(nl + 1, n));
+        StringView val = in.substr(nl + 1, n);
         in.remove_prefix(nl + 1 + n + 1);
+        if (ir_fast) {
+            if (key == "ir") { u.ir_view = val; continue; }
+            if (key == "header" || key == "source" || key == "incdir" || key == "predefs"
+                || key == "defs" || key == "undefs") continue;
+        }
+        String v(val);
         if (key == "path") u.path = std::move(v);
         else if (key == "file") u.shown = std::move(v);
         else if (key == "target") u.target = std::move(v);
@@ -2318,13 +2337,21 @@ bool deserialize_unit(StringView in, Unit& u) {
             u.link.*f->flag = (v == "1") != f->inverted;
         else if (key == "san") {
             char* end = nullptr;
-            Ftl::sanitize.checks |= u32(std::strtoul(v.c_str(), &end, 10));
-            Ftl::sanitize.abort |= u32(std::strtoul(end, &end, 10));
-            if (*end == ' ' && end[1]) Ftl::sanitize.trap |= end[1] == '1', Ftl::sanitize.cxx20_shift |= end[2] == '1';
+            u32 ch = u32(std::strtoul(v.c_str(), &end, 10));
+            u32 ab = u32(std::strtoul(end, &end, 10));
+            bool tr = *end == ' ' && end[1] && end[1] == '1';
+            bool sh = *end == ' ' && end[1] && end[2] == '1';
+            if (defer_globals) {
+                u.san_checks |= ch, u.san_abort |= ab, u.san_trap |= tr, u.san_cxx20_shift |= sh;
+            } else {
+                Ftl::sanitize.checks |= ch, Ftl::sanitize.abort |= ab;
+                Ftl::sanitize.trap |= tr, Ftl::sanitize.cxx20_shift |= sh;
+            }
         }
         else if (key == "incdir") u.include_dirs.push_back(std::move(v));
         else if (key == "embeddir") {
-            if (!contains(embed_dirs, v)) embed_dirs.push_back(std::move(v));
+            if (defer_globals) u.unit_embed_dirs.push_back(std::move(v));
+            else if (!contains(embed_dirs, v)) embed_dirs.push_back(std::move(v));
         }
         else if (key == "mode") {
             char* end = nullptr;
@@ -2485,45 +2512,130 @@ void select_members(Vec<Unit>& units) {
     units.resize(w);
 }
 
-void read_objects(const char* path, Vec<Unit>& units, bool runtime = false) {
+#if defined(__linux__)
+struct MappedFile {
+    void* addr = nullptr;
+    usize len = 0;
+    String owned;
+    MappedFile() = default;
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+    MappedFile(MappedFile&& o) noexcept : addr(o.addr), len(o.len), owned(std::move(o.owned)) {
+        o.addr = nullptr;
+        o.len = 0;
+    }
+    MappedFile& operator=(MappedFile&& o) noexcept {
+        if (this != &o) {
+            reset();
+            addr = o.addr, len = o.len, owned = std::move(o.owned);
+            o.addr = nullptr, o.len = 0;
+        }
+        return *this;
+    }
+    ~MappedFile() { reset(); }
+    void reset() {
+        if (addr) {
+            munmap(addr, len);
+            addr = nullptr, len = 0;
+        }
+        owned.clear();
+    }
+    [[nodiscard]] StringView view() const {
+        return addr ? StringView(static_cast<const char*>(addr), len) : StringView(owned);
+    }
+    void open_file(const char* path) {
+        int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) Ftl::fatal("cannot open '%s': %s", path, std::strerror(errno));
+        struct stat st{};
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            void* p = mmap(nullptr, usize(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+            ::close(fd);
+            if (p != MAP_FAILED) {
+                addr = p;
+                len = usize(st.st_size);
+                return;
+            }
+            owned = read_file(path);
+            return;
+        }
+        ::close(fd);
+        owned = read_file(path);
+    }
+    bool try_open_file(const char* path) {
+        int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        struct stat st{};
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            void* p = mmap(nullptr, usize(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+            ::close(fd);
+            if (p != MAP_FAILED) {
+                addr = p;
+                len = usize(st.st_size);
+                return true;
+            }
+            return Ftl::read_regular_file(path, owned);
+        }
+        ::close(fd);
+        return false;
+    }
+};
+#endif
+
+static void read_objects_data(const char* path, StringView d, Vec<Unit>& units, bool runtime = false,
+                              bool ir_fast = false, bool defer_globals = false) {
     usize first = units.size();
     String foreign;
-    String data = read_file(path);
-    StringView d(data);
     bool thin = d.starts_with("!<thin>\n");
     if (runtime && !thin && !d.starts_with("!<arch>\n")) return;
-    auto one = [&](StringView o, const String& what) {
+    auto one = [&](StringView o, const String& what, bool allow_fast) {
         Unit u;
-        if (runtime && Ftl::Backend::object_unit_section(o).empty()) {
+        StringView sec = Ftl::Backend::object_unit_section(o);
+        if (runtime && sec.empty()) {
             if (foreign.empty()) foreign = what;
             return;
         }
-        if (!deserialize_unit(Ftl::Backend::object_unit_section(o), u))
+        bool fast = allow_fast && ir_fast;
+        if (!deserialize_unit(sec, u, fast, defer_globals))
             Ftl::fatal(
                 "'%s' is not an object file produced by ftlc -c for %s (FTLC does not link prebuilt objects or libraries: "
                 "compile their sources with it)", what.c_str(), Ftl::target_name().c_str()
             );
+        if (fast && (u.ir_view.empty() || !Ftl::IR::ir_unit_usable(u.ir_view))) {
+            u = Unit{};
+            if (!deserialize_unit(sec, u, false, defer_globals))
+                Ftl::fatal(
+                    "'%s' is not an object file produced by ftlc -c for %s (FTLC does not link prebuilt objects or libraries: "
+                    "compile their sources with it)", what.c_str(), Ftl::target_name().c_str()
+                );
+        }
         if (u.target != Ftl::target_name())
             Ftl::fatal(
                 "'%s' was compiled for %s: this ftlc links %s objects only", what.c_str(), u.target.c_str(),
                 Ftl::target_name().c_str()
             );
-        static UnorderedMap<String, u64> hashes;
-        if (u.ir.empty() || !Ftl::IR::ir_unit_usable(u.ir)) {
+        StringView irb = u.ir_blob();
+        if (irb.empty() || !Ftl::IR::ir_unit_usable(irb)) {
+            static Mutex hashes_mu;
+            static UnorderedMap<String, u64> hashes;
             for (const String& h : u.headers) {
                 String file = h.substr(h.find(' ') + 1);
-                auto [it, fresh] = hashes.try_emplace(file, 0);
-                if (fresh && !file_exists(file))
-                    Ftl::fatal("'%s' was compiled with '%s', which is gone: compile it again", what.c_str(), file.c_str());
-                if (fresh) it->second = Ftl::fnv1a(read_file(file.c_str()));
-                if (std::strtoull(h.c_str(), nullptr, 16) != it->second)
+                u64 got = 0;
+                {
+                    Guard lock(hashes_mu);
+                    auto [it, fresh] = hashes.try_emplace(file, 0);
+                    if (fresh && !file_exists(file))
+                        Ftl::fatal("'%s' was compiled with '%s', which is gone: compile it again", what.c_str(), file.c_str());
+                    if (fresh) it->second = Ftl::fnv1a(read_file(file.c_str()));
+                    got = it->second;
+                }
+                if (std::strtoull(h.c_str(), nullptr, 16) != got)
                     Ftl::fatal("'%s' changed after '%s' was compiled: compile it again", file.c_str(), what.c_str());
             }
         }
         u.member = d.starts_with("!<");
         units.push_back(std::move(u));
     };
-    if (!thin && !d.starts_with("!<arch>\n")) return one(d, path);
+    if (!thin && !d.starts_with("!<arch>\n")) return one(d, path, true);
     StringView long_names;
     for (usize at = 8; at + 60 <= d.size();) {
         StringView name = d.substr(at, 16);
@@ -2544,17 +2656,22 @@ void read_objects(const char* path, Vec<Unit>& units, bool runtime = false) {
         if (thin && !table) {
             StringView dir = StringView(path).substr(0, StringView(path).rfind('/') + 1);
             String file = member.starts_with('/') ? member : String(dir) + member;
-            one(read_file(file.c_str()), file);
+            one(read_file(file.c_str()), file, false);
             at += 60;
             continue;
         }
-        if (!table) one(body, String(path) + "(" + member + ")");
+        if (!table) one(body, String(path) + "(" + member + ")", false);
         if (size >= d.size() - at - 60) break;
         at += 60 + size + (size & 1);
     }
     if (units.size() > first && !foreign.empty())
         Ftl::fatal("'%s' is not an object file produced by ftlc -c for %s (FTLC does not link prebuilt objects or "
                    "libraries: compile their sources with it)", foreign.c_str(), Ftl::target_name().c_str());
+}
+
+void read_objects(const char* path, Vec<Unit>& units, bool runtime = false) {
+    String data = read_file(path);
+    read_objects_data(path, data, units, runtime, false, false);
 }
 
 void write_stdout(StringView data) {
@@ -3056,7 +3173,7 @@ FuncCodeCache* func_code_cache = nullptr;
 
 struct CacheSession {
     Ftl::Backend::FuncCodeCache funcs;
-    String pack;
+    String pack, delta_pack;
     Ftl::Hash128 key;
     Ftl::Track::Recorder rec;
     Ftl::BuildCache::Result result;
@@ -3074,6 +3191,7 @@ struct CacheSession {
     }
 };
 CacheSession* cache_session = nullptr;
+static void (*finish_func_code_pack)() = nullptr;
 
 void link_again(const Ftl::Program& prog, const Vec<Ftl::IR::UndefinedUse>& undefined, StringView entry = {}) {
     if (dropped_members.empty()) return;
@@ -3255,6 +3373,7 @@ static String build_glibc_bridge_ir_unit(const Options& opt) {
         "}\n";
     bool saved_bridge = Ftl::glibc_bridge;
     bool saved_no_warn = Ftl::diag_no_warnings();
+    bool saved_small = Ftl::program_is_small();
     Ftl::glibc_bridge = true;
     Ftl::diag_set_no_warnings(true);
     LexResult lx;
@@ -3302,6 +3421,7 @@ static String build_glibc_bridge_ir_unit(const Options& opt) {
     lo.unit_meta = &um;
     lo.unit_all_funcs = &all_funcs;
     IR::Module mod = IR::lower(prog, lo);
+    Ftl::set_program_small(saved_small);
     return IR::serialize_ir_unit(mod, all_funcs, um);
 }
 
@@ -3380,10 +3500,14 @@ int compile_ir_link(Options& opt, Vec<Unit>& units) {
         }
     }
 #endif
+    u64 total_ir_bytes = 0;
     for (const Unit& u : units) {
-        blobs.push_back(u.ir);
+        StringView irb = u.ir_blob();
+        blobs.push_back(irb);
+        total_ir_bytes += irb.size();
         unit_names.push_back(u.shown.empty() ? u.path : u.shown);
     }
+    Ftl::state_program(total_ir_bytes);
     String fallback;
     Vec<Pair<IR::Function*, IR::Function*>> undef_calls;
     IR::LinkIrOptions li_opts;
@@ -3443,14 +3567,14 @@ int compile_ir_link(Options& opt, Vec<Unit>& units) {
 #endif
     Backend::Executable exe(co);
     static Backend::FuncMemo memo;
-    if (Ftl::target_is_x64 && !opt.emit_ir && !co.debug && !co.symbols && !co.elf_object && !debug_env().syms) {
+    if (Ftl::target_is_x64 && !opt.emit_ir && !co.debug && !co.symbols && !debug_env().syms) {
 #if defined(FTL_ARCH_X64)
         exe.copies = true;
 #endif
         memo.init();
         Backend::func_memo = &memo;
-        bool pack = Backend::func_code_cache && opt.opt_level > 0;
-        exe.memo_on = memo.image || !memo.record.empty() || !memo.disk.empty() || pack;
+        bool pack = Backend::func_code_cache != nullptr;
+        exe.memo_on = (!co.elf_object && (memo.image || !memo.record.empty())) || !memo.disk.empty() || pack;
         exe.memo_all = !memo.disk.empty() || pack;
     }
     IR::optimize(mod, opt.opt_level, &exe);
@@ -3505,6 +3629,7 @@ int compile_ir_link(Options& opt, Vec<Unit>& units) {
     }
     diag_summary();
     if (skip_teardown && !cache_session && !std::getenv("FTLC_PROFILE")) {
+        if (finish_func_code_pack) finish_func_code_pack();
         std::fflush(nullptr);
         _exit(0);
     }
@@ -3518,7 +3643,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         bool all_ir = true;
         String first_why;
         for (const Unit& u : *units) {
-            if (u.ir.empty() || !Ftl::IR::ir_unit_usable(u.ir, &first_why)) {
+            StringView irb = u.ir_blob();
+            if (irb.empty() || !Ftl::IR::ir_unit_usable(irb, &first_why)) {
                 all_ir = false;
                 break;
             }
@@ -4072,14 +4198,14 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     bool facts = !opt.facts.empty() && !opt.emit_ir;
     static Backend::FuncMemo memo;
     if (Ftl::target_is_x64 && !opt.emit_ir && !inline_notes && !facts && opt.pgo == Options::Pgo::None && !co.debug
-        && !co.symbols && !co.elf_object && !debug_env().syms) {
+        && !co.symbols && !debug_env().syms) {
 #if defined(FTL_ARCH_X64)
         exe.copies = true;
 #endif
         memo.init();
         Backend::func_memo = &memo;
-        bool pack = Backend::func_code_cache && opt.opt_level > 0;
-        exe.memo_on = memo.image || !memo.record.empty() || !memo.disk.empty() || pack;
+        bool pack = Backend::func_code_cache != nullptr;
+        exe.memo_on = (!co.elf_object && (memo.image || !memo.record.empty())) || !memo.disk.empty() || pack;
         exe.memo_all = !memo.disk.empty() || pack;
     }
     if (facts) IR::Facts::on = true, IR::Facts::begin(mod);
@@ -4237,6 +4363,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     }
     diag_summary();
     if (skip_teardown && !cache_session && !std::getenv("FTLC_PROFILE")) {
+        if (finish_func_code_pack) finish_func_code_pack();
         std::fflush(nullptr);
         _exit(0);
     }
@@ -4290,22 +4417,30 @@ StringView uncached_variable() {
     return {};
 }
 
-bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache::Config& cfg, Ftl::Hash128& key,
-               Ftl::Hash128& pack) {
-    if (opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
-        || opt.time_json || opt.plugin_trace || !opt.facts.empty()
+bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache::Config& cfg,
+               Ftl::Hash128& key, Ftl::Hash128& pack, int cache_flag = -1, bool* full_ok_out = nullptr) {
+    bool full_ok = true;
+    if (opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly
+        || opt.plugin_trace || !opt.facts.empty()
         || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty()
         || opt.fix != Ftl::FixMode::Off)
         return false;
+    if (opt.time_phases || opt.time_json) {
+        if (cache_flag != 1) return false;
+        full_ok = false;
+    }
 #if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
-    if (opt.native.active() || !opt.libs.empty()) return false;
+    if (opt.native.active() || !opt.libs.empty()) full_ok = false;
 #endif
+    if (!full_ok_out && !full_ok) return false;
+    if (full_ok_out) *full_ok_out = full_ok;
     usize sources = 0;
     for (const char* in : opt.inputs) {
         if (in[0] == '-' && !in[1]) return false;
         sources += !is_object_path(in);
     }
     if (opt.compile_only && sources != 1) return false;
+    if (opt.compile_only && !full_ok) return false;
     if (!uncached_variable().empty()) return Ftl::BuildCache::count_outcome(cfg, 2), false;
     String id = Ftl::BuildCache::build_id(cfg);
     if (id.empty()) return false;
@@ -4320,6 +4455,10 @@ bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache:
     for (int i = 1; i < argc; ++i) {
         StringView a(argv[i]);
         if (a.starts_with("--cache")) continue;
+        if (a == "--time" || a == "--time-json") {
+            h.field(a);
+            continue;
+        }
         if (a == "-j" && i + 1 < argc) {
             ++i;
             continue;
@@ -4343,6 +4482,7 @@ int invoke_system_linker(const Options& opt, const String& ftlc_obj) {
     Vec<String> args;
     const char* ld_env = std::getenv("FTLC_LD");
     args.push_back(ld_env && *ld_env ? String(ld_env) : String("cc"));
+    if (!opt.native.fuse_ld.empty()) args.push_back("-fuse-ld=" + opt.native.fuse_ld);
     if (opt.native.build_shared) {
         args.push_back("-shared");
         if (!opt.native.soname.empty()) args.push_back("-Wl,-soname," + opt.native.soname);
@@ -4454,45 +4594,155 @@ int main_on_large_stack(int argc, char** argv) {
         opt.dep_target = make_quote(source_stem(opt.input) + ".o");
     BuildCache::Config cache_cfg = BuildCache::config(cache_flag);
     Hash128 key, pack_key;
-    if (cache_cfg.enabled && cache_key(opt, argc, argv, cache_cfg, key, pack_key)) {
+    bool full_cache = true;
+    if (cache_cfg.enabled && cache_key(opt, argc, argv, cache_cfg, key, pack_key, cache_flag, &full_cache)) {
         static CacheSession session;
-        session.key = key;
-        BuildCache::Result hit;
-        if (BuildCache::lookup(cache_cfg, session.key, hit)) {
-            BuildCache::count_outcome(cache_cfg, 0);
-            return replay(hit);
+        if (full_cache) {
+            session.key = key;
+            BuildCache::Result hit;
+            if (BuildCache::lookup(cache_cfg, session.key, hit)) {
+                BuildCache::count_outcome(cache_cfg, 0);
+                return replay(hit);
+            }
+            cache_session = &session;
         }
-        cache_session = &session;
         String pack_path = BuildCache::entry_path(cache_cfg, 'p', pack_key);
-        if (Ftl::read_regular_file(pack_path, session.pack)
-            && !BuildCache::decode_pack(session.pack, session.funcs.old)) {
-            session.funcs.old.clear();
-            unlink(pack_path.c_str());
-        } else if (!session.pack.empty()) {
-            BuildCache::touch(pack_path);
+        String delta_path = pack_path + ".d";
+        bool base_loaded = false;
+        usize base_bytes = 0;
+        StringView delta_view;
+#if defined(FTL_OS_LINUX)
+        MappedFile pack_map, delta_map;
+        if (pack_map.try_open_file(pack_path.c_str()) && !pack_map.view().empty()) {
+            if (!BuildCache::decode_pack(pack_map.view(), session.funcs.old)) {
+                session.funcs.old.clear();
+                unlink(pack_path.c_str());
+            } else {
+                BuildCache::touch(pack_path);
+                base_loaded = true;
+                base_bytes = pack_map.view().size();
+            }
+        }
+#endif
+        if (!base_loaded && Ftl::read_regular_file(pack_path, session.pack)) {
+            if (!BuildCache::decode_pack(session.pack, session.funcs.old)) {
+                session.funcs.old.clear();
+                session.pack.clear();
+                unlink(pack_path.c_str());
+            } else if (!session.pack.empty()) {
+                BuildCache::touch(pack_path);
+                base_loaded = true;
+                base_bytes = session.pack.size();
+            }
+        }
+        bool delta_loaded = false;
+#if defined(FTL_OS_LINUX)
+        if (delta_map.try_open_file(delta_path.c_str()) && !delta_map.view().empty()) {
+            if (!BuildCache::decode_pack(delta_map.view(), session.funcs.old)) {
+                unlink(delta_path.c_str());
+            } else {
+                BuildCache::touch(delta_path);
+                delta_loaded = true;
+                delta_view = delta_map.view();
+            }
+        }
+#endif
+        if (!delta_loaded && Ftl::read_regular_file(delta_path, session.delta_pack)) {
+            if (!BuildCache::decode_pack(session.delta_pack, session.funcs.old)) {
+                session.delta_pack.clear();
+                unlink(delta_path.c_str());
+            } else if (!session.delta_pack.empty()) {
+                BuildCache::touch(delta_path);
+                delta_loaded = true;
+                delta_view = session.delta_pack;
+            }
         }
         session.funcs.salt = BuildCache::build_id(cache_cfg);
         const char* verify = std::getenv("FTLC_CACHE_VERIFY");
         session.funcs.verify = verify && *verify && std::strcmp(verify, "0") != 0;
         Backend::func_code_cache = &session.funcs;
-        Track::recorder = &session.rec;
-        diag_capture(&session.result.err);
-        int status = compile_main(opt);
-        diag_capture(nullptr);
-        Track::recorder = nullptr;
-        Backend::func_code_cache = nullptr;
-        if (status == 0 && !session.funcs.fresh.empty()) {
-            if (session.funcs.misses.load() || session.funcs.old.empty())
-                BuildCache::put_atomic(pack_path, BuildCache::encode_pack(session.funcs.fresh));
-            if (session.funcs.verify)
+        static BuildCache::Config* pack_cfg_ptr = nullptr;
+        static String* pack_path_ptr = nullptr;
+        static String* delta_path_ptr = nullptr;
+        static bool pack_full_flag = true;
+        static bool pack_base_loaded = false;
+        static usize pack_base_bytes = 0;
+        static StringView pack_delta_view;
+        static bool pack_saved = false;
+        pack_cfg_ptr = &cache_cfg;
+        pack_path_ptr = &pack_path;
+        delta_path_ptr = &delta_path;
+        pack_full_flag = full_cache;
+        pack_base_loaded = base_loaded;
+        pack_base_bytes = base_bytes;
+        pack_delta_view = delta_view;
+        pack_saved = false;
+        auto save_pack = [] {
+            if (pack_saved) return;
+            pack_saved = true;
+            Backend::FuncCodeCache* fc = Backend::func_code_cache;
+            Backend::func_code_cache = nullptr;
+            finish_func_code_pack = nullptr;
+            if (!fc || fc->fresh.empty()) return;
+            auto from_delta = [](StringView sv) {
+                if (sv.empty() || pack_delta_view.empty()) return false;
+                uptr p = reinterpret_cast<uptr>(sv.data());
+                uptr b = reinterpret_cast<uptr>(pack_delta_view.data());
+                return p >= b && p < b + pack_delta_view.size();
+            };
+            usize new_bytes = 0, delta_kept_bytes = 0;
+            bool any_new = false;
+            for (const auto& c : fc->fresh) {
+                if (!c.code.empty()) {
+                    any_new = true;
+                    new_bytes += c.code.size() + 32;
+                } else if (from_delta(c.reused)) {
+                    delta_kept_bytes += c.reused.size() + 32;
+                }
+            }
+            if (any_new || !pack_base_loaded) {
+                BuildCache::mark(*pack_cfg_ptr);
+                usize delta_limit = max(pack_base_bytes / 8, usize{16} << 20);
+                if (pack_base_loaded && pack_base_bytes >= (usize{4} << 20)
+                    && new_bytes + delta_kept_bytes <= delta_limit) {
+                    String delta = BuildCache::encode_pack_if(fc->fresh, [&](const auto& c) {
+                        return !c.code.empty() || from_delta(c.reused);
+                    });
+                    BuildCache::put_atomic(*delta_path_ptr, delta);
+                } else {
+                    String packed = BuildCache::encode_pack(fc->fresh);
+                    if (BuildCache::put_atomic(*pack_path_ptr, packed)) unlink(delta_path_ptr->c_str());
+                    if (!pack_full_flag && packed.size() > pack_cfg_ptr->max_bytes / 64)
+                        BuildCache::evict(*pack_cfg_ptr);
+                }
+            }
+            if (fc->verify)
                 std::fprintf(stderr, "function code cache: %zu reused (verified), %zu generated\n",
-                             session.funcs.hits.load(), session.funcs.misses.load());
+                             fc->hits.load(), fc->misses.load());
+        };
+        if (!full_cache) finish_func_code_pack = save_pack;
+        if (full_cache) {
+            Track::recorder = &session.rec;
+            diag_capture(&session.result.err);
         }
-        if (status == 0 && session.storable && !session.rec.uncacheable) {
-            BuildCache::store(cache_cfg, session.key, std::move(session.rec.entries), session.result);
-            BuildCache::count_outcome(cache_cfg, 1);
-        } else {
-            BuildCache::count_outcome(cache_cfg, 2);
+        int status = compile_main(opt);
+        if (full_cache) {
+            diag_capture(nullptr);
+            Track::recorder = nullptr;
+        }
+        if (status == 0) save_pack();
+        else Backend::func_code_cache = nullptr, finish_func_code_pack = nullptr;
+        if (full_cache) {
+            if (status == 0 && session.storable && !session.rec.uncacheable) {
+                BuildCache::store(cache_cfg, session.key, std::move(session.rec.entries), session.result);
+                BuildCache::count_outcome(cache_cfg, 1);
+            } else {
+                BuildCache::count_outcome(cache_cfg, 2);
+            }
+        }
+        if (skip_teardown && !std::getenv("FTLC_PROFILE")) {
+            std::fflush(nullptr);
+            _exit(status);
         }
         return status;
     }
@@ -4803,6 +5053,35 @@ int compile_main(Options& opt) {
     auto first_mention = [&](const String& p) {
         return !p.ends_with(".a") || archives.insert(canonical_path(p)).second;
     };
+    Vec<MappedFile> mapped_inputs(opt.inputs.size());
+    Vec<u8> slot_is_ftlc(opt.inputs.size(), 0);
+    Vec<Vec<Unit>> slot_units(opt.inputs.size());
+    {
+        Vec<u32> obj_slots;
+        obj_slots.reserve(opt.inputs.size());
+        for (usize k = 0; k < opt.inputs.size(); ++k) {
+            const char* in = opt.inputs[k];
+            if (is_object_path(in) && !is_shared_path(in)) obj_slots.push_back(u32(k));
+        }
+        bool ir_fast = opt.ir_link && !opt.link.debug && !opt.emit_ir && !opt.assembly && !opt.preprocess
+            && !opt.syntax_only && opt.pgo == Options::Pgo::None && opt.facts.empty();
+        if (!obj_slots.empty()) {
+            u64 work = max<u64>(u64(obj_slots.size()) * 256 * Ftl::work_ns,
+                                obj_slots.size() >= 16 ? Ftl::small_program_work : 0);
+            Ftl::parallel_for(obj_slots, work, [&](u32 k) {
+                const char* in = opt.inputs[k];
+                mapped_inputs[k].open_file(in);
+                StringView d = mapped_inputs[k].view();
+                bool is_arch = d.starts_with("!<arch>\n") || d.starts_with("!<thin>\n");
+                if (!is_arch && !Ftl::Backend::object_unit_section(d).empty()) {
+                    slot_is_ftlc[k] = 1;
+                    read_objects_data(in, d, slot_units[k], false, ir_fast, true);
+                } else if (is_arch && is_ftlc_archive(d, in)) {
+                    slot_is_ftlc[k] = 2;
+                }
+            });
+        }
+    }
     for (usize k = 0; k <= opt.inputs.size(); ++k) {
         for (const auto& wf : opt.wl_order_flags) {
             if (wf.first != k) continue;
@@ -4831,12 +5110,24 @@ int compile_main(Options& opt) {
             if (!load_native_shared(in, opt.native))
                 Ftl::fatal("'%s': not a valid x86-64 ELF shared library", in);
         } else {
-            String d = read_file(in);
-            bool is_ftlc = !Ftl::Backend::object_unit_section(d).empty() || is_ftlc_archive(d, in);
-            if (is_ftlc) {
-                if (first_mention(in)) read_objects(in, units);
+            StringView d = mapped_inputs[k].view();
+            if (Ftl::Track::on()) Ftl::Track::read(in, d);
+            if (slot_is_ftlc[k] == 1) {
+                for (Unit& u : slot_units[k]) {
+                    Ftl::sanitize.checks |= u.san_checks;
+                    Ftl::sanitize.abort |= u.san_abort;
+                    Ftl::sanitize.trap |= u.san_trap;
+                    Ftl::sanitize.cxx20_shift |= u.san_cxx20_shift;
+                    for (String& ed : u.unit_embed_dirs)
+                        if (!contains(embed_dirs, ed)) embed_dirs.push_back(std::move(ed));
+                    u.unit_embed_dirs.clear();
+                    units.push_back(std::move(u));
+                }
+                slot_units[k].clear();
+            } else if (slot_is_ftlc[k] == 2) {
+                if (first_mention(in)) read_objects_data(in, d, units, false, false, false);
             } else if (!load_native_obj_or_archive(in, d, opt.native)) {
-                read_objects(in, units);
+                read_objects_data(in, d, units, false, false, false);
             }
         }
     }

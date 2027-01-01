@@ -840,7 +840,7 @@ static u64 facts_key(const Function& f) {
               | u64(f.loops) << 25 | u64(f.constant_p) << 26 | u64(f.reg_ret) << 27 | u64(f.has_call_hi) << 28
               | u64(f.ret_bool) << 29 | u64(u8(f.allocator)) << 30 | u64(f.align) << 40);
     h.add_u64(u64(f.dispatch_arg) << 32 | f.dispatch_targets).add_u64(u64(f.byval_plan));
-    h.add_u64(u64(f.no_popcnt));
+    h.add_u64(u64(f.no_popcnt) | u64(f.external_import) << 1 | u64(f.external_export) << 2 | u64(f.c_linkage) << 3);
     if (f.raises_isa) h.add_u64(f.target_isa | 1ull << 63);
     h.add_u64(f.ret_pieces.size() << 32 | f.arg_pieces.size());
     for (const auto& r : f.ret_pieces) h.add_u64(u64(r.offset) | u64(u8(r.mem)) << 8 | u64(r.sign) << 16);
@@ -916,6 +916,7 @@ static Vec<i32> identical_functions(const Module& m) {
             for (usize j = begin; j < end; ++j) keys[at[j]] = key_of(at[j]);
         });
         shapes.clear();
+        shapes.reserve(at.size() * 2 + 16);
         for (u32 k : at) ++shapes[keys[k]];
         erase_if(at, [&](u32 k) { return shapes[keys[k]] < 2; });
     };
@@ -931,6 +932,7 @@ static Vec<i32> identical_functions(const Module& m) {
         return (shapes.find(keys[k])->second > 8 ? body_prefix_key(*m.funcs[k], ~0u) : keys[k]) ^ facts[k];
     }, 16);
     UnorderedMap<u64, Vec<i32>> reps;
+    reps.reserve(at.size() + 16);
     for (u32 k : at) {
         Vec<i32>& rs = reps[keys[k]];
         for (i32 r : rs)
@@ -1151,19 +1153,33 @@ void optimize(Module& m, int level, FunctionSink* sink) {
         if (f.code || (rep_of[k] >= 0 && !verify)) return;
         phase(f);
     }, false);
-    for (usize k = 0; k < m.funcs.size(); ++k)
-        if (rep_of[k] >= 0) {
-            Function& f = *m.funcs[k];
-            const Function& r = *m.funcs[rep_of[k]];
-            if (verify) {
+    if (verify) {
+        for (usize k = 0; k < m.funcs.size(); ++k)
+            if (rep_of[k] >= 0) {
+                Function& f = *m.funcs[k];
+                const Function& r = *m.funcs[rep_of[k]];
                 if (!sink->same_code(f, r) || f.local_consts != r.local_consts
                     || f.asm_impossible_at != r.asm_impossible_at)
                     fatal("internal: {}'s code differs from its identical {}'s", f.name, r.name);
-            } else if (sink->take_copy(f, r)) {
-                f.local_consts = r.local_consts, f.asm_impossible_at = r.asm_impossible_at;
-                release_body(f);
-            } else phase(f);
+            }
+    } else {
+        Vec<u32> dups;
+        for (usize k = 0; k < m.funcs.size(); ++k)
+            if (rep_of[k] >= 0) dups.push_back(u32(k));
+        if (!dups.empty()) {
+            parallel_for(iota_order(dups.size()), dups.size() * 2048, [&](u32 idx) {
+                usize k = dups[idx];
+                Function& f = *m.funcs[k];
+                const Function& r = *m.funcs[rep_of[k]];
+                if (sink->take_copy(f, r)) {
+                    f.local_consts = r.local_consts, f.asm_impossible_at = r.asm_impossible_at;
+                    release_body(f);
+                } else {
+                    phase(f);
+                }
+            });
         }
+    }
     resolve_local_constants(m);
 }
 

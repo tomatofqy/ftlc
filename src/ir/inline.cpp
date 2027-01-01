@@ -335,6 +335,7 @@ class CallLists {
     explicit CallLists(Module& m) : lists_(m.funcs.size()) {
         const Vec<Function*>& funcs = m.funcs;
         const bool profiled = m.profiled;
+        pos_.reserve(funcs.size() * 2 + 16);
         for (usize k = 0; k < funcs.size(); ++k) pos_.emplace(funcs[k], u32(k));
         for_each_function(m, funcs, [&](Function& f, usize k) {
             check_calls(f);
@@ -345,6 +346,7 @@ class CallLists {
     CallLists(Module& m, Vec<Vec<Function*>>&& every) : lists_(m.funcs.size()), every_(std::move(every)) {
         const Vec<Function*>& funcs = m.funcs;
         const bool profiled = m.profiled;
+        pos_.reserve(funcs.size() * 2 + 16);
         for (usize k = 0; k < funcs.size(); ++k) pos_.emplace(funcs[k], u32(k));
         for_each_function(m, funcs, [&](Function&, usize k) {
             for (Function* g : every_[k])
@@ -1726,12 +1728,20 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
     constexpr u32 hot_caller_cap = 2 * caller_cap, hot_small_caller_cap = 6 * caller_cap;
     constexpr usize hot_scc_depth = 4;
     const auto [hot_count, cold_count] = m.profiled ? profile_thresholds(m) : Pair<u64, u64>{~u64{0}, 0};
+    struct SccMembers {
+        u32 base = 0, len = 0;
+        [[nodiscard]] bool contains(const Function* g) const {
+            u32 x = g->inline_id;
+            return x >= base && x - base < len;
+        }
+        [[nodiscard]] u32 pos(const Function* g) const { return g->inline_id - base; }
+    };
     struct HotSites {
         const Module& m;
         const Function& f;
         const Vec<u8>& recursive;
         const Vec<u32>& size_of;
-        const UnorderedMap<const Function*, u32>& member_pos;
+        SccMembers member_pos;
         u32 n;
         usize scc_size;
         u64 hot_count, cold_count;
@@ -1794,6 +1804,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
     UnorderedSet<const Function*> forced_set;
     Atomic<bool> vector_inlined = false;
     if (vector_only) {
+        forced_set.reserve(m.funcs.size() / 4 + 64);
         UnorderedMap<const Function*, i64> spliced;
         auto spliced_size = [&](const Function& g) -> i64 {
             if (g.blocks.size() != 1 || g.blocks[0]->insts.empty() || g.blocks[0]->insts.back()->op != Op::Ret) return -1;
@@ -1987,9 +1998,10 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
         for (u32 g : callee_ids[f0])
             if (g == f0) recursive[g] = 1;
     }
-    Vec<u32> level(sccs.size(), 0), scc_of(n + 1, 0);
+    Vec<u32> level(sccs.size(), 0), scc_of(n + 1, 0), scc_base(sccs.size(), 0);
     u32 levels = 0;
     for (usize s = 0, k = 0; s < sccs.size(); k += sccs[s].size(), ++s) {
+        scc_base[s] = u32(k);
         for (usize j = 0; j < sccs[s].size(); ++j) scc_of[k + j] = u32(s);
         for (usize j = 0; j < sccs[s].size(); ++j)
             for (u32 g : callee_ids[k + j])
@@ -2003,12 +2015,12 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
     auto calls_itself = [](const Function* g) {
         return any_inst(*g, [g](const Inst* i) { return i->op == Op::Call && i->callee == g; });
     };
-    auto flat_entry = [&](const Vec<Function*>& scc, const UnorderedMap<const Function*, u32>& pos) -> Function* {
+    auto flat_entry = [&](const Vec<Function*>& scc, SccMembers pos) -> Function* {
         Vec<u32> inside(scc.size(), 0);
         for (Function* f : scc) {
             if (size_of[id(f)] > single_site_loop_limit || f->calls_setjmp) return nullptr;
             for (u32 g : callee_ids[id(f)])
-                if (auto it = g < n ? pos.find(all[g]) : pos.end(); it != pos.end()) ++inside[it->second];
+                if (g < n && pos.contains(all[g])) ++inside[pos.pos(all[g])];
         }
         Function* entry = nullptr;
         for (usize k = 0; k < scc.size(); ++k)
@@ -2024,15 +2036,15 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
             state[k] = 1;
             total[k] = size_of[id(scc[k])];
             for (u32 g : callee_ids[id(scc[k])])
-                if (auto it = g < n ? pos.find(all[g]) : pos.end(); it != pos.end() && all[g] != entry) {
-                    usize j = it->second;
+                if (g < n && pos.contains(all[g]) && all[g] != entry) {
+                    usize j = pos.pos(all[g]);
                     if (state[j] == 1 || (!state[j] && !self(self, j))) return false;
                     total[k] = min<u64>(total[k] + total[j], u64{1} << 40);
                 }
             state[k] = 2;
             return true;
         };
-        usize e = pos.find(entry)->second;
+        usize e = pos.pos(entry);
         for (usize k = 0; k < scc.size(); ++k)
             if (!state[k] && !acyclic(acyclic, k)) return nullptr;
         if (total[e] > flat_limit) return nullptr;
@@ -2050,36 +2062,72 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
     };
     auto process = [&](usize s, TaskQueue& helpers) {
         const Vec<Function*>& scc = sccs[s];
-        if (!vector_only)
-            for (Function* f : scc) compute_float_leaf(f);
-        UnorderedMap<const Function*, u32> member_pos;
+        SccMembers member_pos = scc.size() > 1 ? SccMembers{scc_base[s], u32(scc.size())} : SccMembers{0, 0};
         Vec<u32> member_size;
         bool split = !vector_only && scc.size() >= split_scc;
         bool members = !vector_only && scc.size() > 1 && !split;
-        if (scc.size() > 1)
-            for (Function* g : scc) member_pos.emplace(g, u32(member_pos.size()));
+        if (!vector_only) {
+            if (split) {
+                constexpr usize chunk = 256;
+                usize nchunks = (scc.size() + chunk - 1) / chunk;
+                Vec<DeferredTask*> tasks;
+                tasks.reserve(nchunks);
+                for (usize ci = 0; ci < nchunks; ++ci) {
+                    usize beg = ci * chunk, end = min(scc.size(), beg + chunk);
+                    tasks.push_back(helpers.defer([&, beg, end] {
+                        for (usize j = beg; j < end; ++j) compute_float_leaf(scc[j]);
+                    }));
+                }
+                for (DeferredTask* t : tasks) helpers.wait(t);
+            } else {
+                for (Function* f : scc) compute_float_leaf(f);
+            }
+        }
         if (members)
             for (Function* g : scc) member_size.push_back(calls_itself(g) ? 0 : size_of[id(g)]);
         Vec<DeferredTask*> cleanups(members ? scc.size() : 0, nullptr);
         Function* flat = members ? flat_entry(scc, member_pos) : nullptr;
         Vec<u8> member_intrinsic((vector_only || split) && scc.size() > 1 ? scc.size() : 0, 0);
         Vec<u8> member_wrap(members || split ? scc.size() : 0, 0);
-        for (usize k = 0; k < member_wrap.size(); ++k) {
+        Vec<u8> late(split ? scc.size() : 0, 0);
+        auto prep_member = [&](usize k) {
             const Function* g = scc[k];
             u32 sz = size_of[id(g)];
-            if (sz == 0 || sz > max(scc_wrapper_limit, scc_always_limit) || calls_itself(g)) continue;
-            if (g->always_inline && sz <= scc_always_limit) member_wrap[k] = 1;
-            else if (sz <= scc_wrapper_limit) {
-                usize ncalls = 0;
-                for (const Inst* i : insts_of(*g)) ncalls += i->op == Op::Call;
-                member_wrap[k] = ncalls <= 1;
+            bool self_call = false;
+            bool self_checked = false;
+            auto is_self = [&] {
+                if (!self_checked) self_call = calls_itself(g), self_checked = true;
+                return self_call;
+            };
+            if (sz > 0 && sz <= max(scc_wrapper_limit, scc_always_limit) && !is_self()) {
+                if (g->always_inline && sz <= scc_always_limit) member_wrap[k] = 1;
+                else if (sz <= scc_wrapper_limit) {
+                    usize ncalls = 0;
+                    for (const Inst* i : insts_of(*g)) ncalls += i->op == Op::Call;
+                    member_wrap[k] = ncalls <= 1;
+                }
             }
+            if (split) {
+                if (member_wrap[k]) late[k] = 5;
+                else if (sz <= single_site_limit && !is_self())
+                    late[k] = 1 + (sz <= member_few_limit) + (sz <= inline_limit) + (sz <= cold_inline_cost);
+            }
+        };
+        if (split) {
+            constexpr usize chunk = 256;
+            usize nchunks = (scc.size() + chunk - 1) / chunk;
+            Vec<DeferredTask*> tasks;
+            tasks.reserve(nchunks);
+            for (usize ci = 0; ci < nchunks; ++ci) {
+                usize beg = ci * chunk, end = min(scc.size(), beg + chunk);
+                tasks.push_back(helpers.defer([&, beg, end] {
+                    for (usize j = beg; j < end; ++j) prep_member(j);
+                }));
+            }
+            for (DeferredTask* t : tasks) helpers.wait(t);
+        } else {
+            for (usize k = 0; k < member_wrap.size(); ++k) prep_member(k);
         }
-        Vec<u8> late(split ? scc.size() : 0, 0);
-        for (usize k = 0; k < late.size(); ++k)
-            if (u32 sz = size_of[id(scc[k])]; member_wrap[k]) late[k] = 5;
-            else if (!calls_itself(scc[k]) && sz <= single_site_limit)
-                late[k] = 1 + (sz <= member_few_limit) + (sz <= inline_limit) + (sz <= cold_inline_cost);
         UnorderedMap<u32, i32>& scc_delta = site_delta[s];
         Vec<u32>& scc_dead = dead_delta[s];
         auto sites = [&](Function* g) {
@@ -2101,7 +2149,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
             if (vector_only) {
                 bool any_vector = false, any_forced = false;
                 for (u32 g : callee_ids[id(f)])
-                    if (g < n && !(scc.size() > 1 && member_pos.contains(all[g])))
+                    if (g < n && (intrinsic[g] || forced(all[g])) && !(scc.size() > 1 && member_pos.contains(all[g])))
                         any_vector |= intrinsic[g], any_forced |= forced(all[g]);
                 if (!any_vector && !any_forced) return;
                 if (!sized[id(f)] && (any_vector || forced(f))) finish_function(f);
@@ -2278,11 +2326,11 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                         Facts::not_inlined(*f, *g, c, "in the caller's call cycle (only small members, once)");
                     if (vector_only || g == f || scc.size() < 2) continue;
                     if (flat && (f != flat || g == flat)) continue;
-                    u32 gp = member_pos.find(g)->second;
-                    if (split && late[gp] <= late[member_pos.find(f)->second]) continue;
+                    u32 gp = member_pos.pos(g);
+                    if (split && late[gp] <= late[member_pos.pos(f)]) continue;
                     if (!split) helpers.wait(cleanups[gp]);
                     u32 gsz = split ? size_of[id(g)] : member_size[gp];
-                    if (member_wrap[member_pos.find(f)->second] && f->always_inline && size + gsz > scc_always_limit) continue;
+                    if (member_wrap[member_pos.pos(f)] && f->always_inline && size + gsz > scc_always_limit) continue;
                     auto usual = [&] {
                         if (flat) return true;
                         if (forced_exposed.contains(c)) return false;
@@ -2598,7 +2646,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                 keep_o0 &= !vector;
                 if (intrinsic[gi]) {
                     if (member_intrinsic.empty()) intrinsic[id(f)] = 1;
-                    else member_intrinsic[member_pos.find(f)->second] = 1;
+                    else member_intrinsic[member_pos.pos(f)] = 1;
                 }
                 else if (runtime_vector[gi] && f->is_runtime && !f->declared_inline) runtime_vector[id(f)] = 1;
                 size += gs;
@@ -2665,7 +2713,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                 any_change = 1;
                 inl.finish();
                 if (members) {
-                    u32 fp = member_pos[f];
+                    u32 fp = member_pos.pos(f);
                     cleanups[fp] = helpers.defer([&, f, fp] {
                         cleanup_function(m, *f);
                         member_size[fp] = calls_itself(f) ? 0 : code_size(*f);
@@ -2708,20 +2756,44 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
             }
         };
         if ((vector_only || split) && scc.size() > 1) {
-            Vec<UnorderedMap<u32, i32>> deltas(scc.size());
-            Vec<u8> changed(scc.size(), 0);
-            for (u8 round = 0; round < 6; ++round) {
+            constexpr usize chunk = 128;
+            u8 max_round = late.empty() ? 1 : 6;
+            Vec<usize> bucket;
+            bucket.reserve(scc.size());
+            for (u8 round = 0; round < max_round; ++round) {
+                bucket.clear();
+                if (late.empty()) {
+                    bucket.resize(scc.size());
+                    std::iota(bucket.begin(), bucket.end(), usize(0));
+                } else {
+                    for (usize k = 0; k < scc.size(); ++k)
+                        if (late[k] == round) bucket.push_back(k);
+                }
+                if (bucket.empty()) continue;
+                usize nchunks = (bucket.size() + chunk - 1) / chunk;
+                Vec<UnorderedMap<u32, i32>> cdeltas(nchunks);
+                Vec<u8> cchanged(nchunks, 0);
                 Vec<DeferredTask*> tasks;
-                for (usize k = 0; k < scc.size(); ++k)
-                    if ((late.empty() ? 0 : late[k]) == round)
-                        tasks.push_back(helpers.defer([&, k] { process_member(scc[k], deltas[k], changed[k]); }));
+                tasks.reserve(nchunks);
+                for (usize ci = 0; ci < nchunks; ++ci) {
+                    usize beg = ci * chunk, end = min(bucket.size(), beg + chunk);
+                    tasks.push_back(helpers.defer([&, ci, beg, end] {
+                        UnorderedMap<u32, i32>& d = cdeltas[ci];
+                        u8 ch = 0;
+                        for (usize j = beg; j < end; ++j)
+                            process_member(scc[bucket[j]], d, ch);
+                        cchanged[ci] = ch;
+                    }));
+                }
                 for (DeferredTask* t : tasks) helpers.wait(t);
+                for (usize ci = 0; ci < nchunks; ++ci) {
+                    if (!vector_only)
+                        for (auto [key, d] : cdeltas[ci]) scc_delta[key] += d;
+                    scc_changed[s] |= cchanged[ci];
+                }
             }
-            for (usize k = 0; k < scc.size(); ++k) {
+            for (usize k = 0; k < scc.size(); ++k)
                 if (member_intrinsic[k]) intrinsic[id(scc[k])] = 1;
-                for (auto [key, d] : deltas[k]) scc_delta[key] += d;
-                scc_changed[s] |= changed[k];
-            }
         } else {
             for (Function* f : scc)
                 if (f != flat) process_member(f, scc_delta, scc_changed[s]);
@@ -2733,11 +2805,34 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
         if (vector_only && none_of(scc, [&](Function* f) { return intrinsic[id(f)] || forced(f); }))
             return;
         if (scc.size() == 1) return finish_function(scc[0]);
+        constexpr usize chunk = 128;
+        usize nchunks = (scc.size() + chunk - 1) / chunk;
         Vec<DeferredTask*> finish;
-        for (Function* f : scc) finish.push_back(helpers.defer([&, f] { finish_function(f, false); }));
+        finish.reserve(nchunks);
+        for (usize ci = 0; ci < nchunks; ++ci) {
+            usize beg = ci * chunk, end = min(scc.size(), beg + chunk);
+            finish.push_back(helpers.defer([&, beg, end] {
+                for (usize j = beg; j < end; ++j) finish_function(scc[j], false);
+            }));
+        }
         for (DeferredTask* t : finish) helpers.wait(t);
-        if (!vector_only)
-            for (Function* f : scc) compute_float_leaf(f);
+        if (!vector_only) {
+            if (split) {
+                constexpr usize chunk = 256;
+                usize nchunks = (scc.size() + chunk - 1) / chunk;
+                Vec<DeferredTask*> tasks;
+                tasks.reserve(nchunks);
+                for (usize ci = 0; ci < nchunks; ++ci) {
+                    usize beg = ci * chunk, end = min(scc.size(), beg + chunk);
+                    tasks.push_back(helpers.defer([&, beg, end] {
+                        for (usize j = beg; j < end; ++j) compute_float_leaf(scc[j]);
+                    }));
+                }
+                for (DeferredTask* t : tasks) helpers.wait(t);
+            } else {
+                for (Function* f : scc) compute_float_leaf(f);
+            }
+        }
     };
     auto list_uses = [&m](Function& f) {
         list_calls_and_global_uses(f, m.globals.size());
@@ -2747,8 +2842,16 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
         if (vector_only) return;
         const Vec<Function*>& scc = sccs[s];
         if (scc.size() == 1) return list_uses(*scc[0]);
+        constexpr usize chunk = 128;
+        usize nchunks = (scc.size() + chunk - 1) / chunk;
         Vec<DeferredTask*> lists;
-        for (Function* f : scc) lists.push_back(helpers.defer([&, f] { list_uses(*f); }));
+        lists.reserve(nchunks);
+        for (usize ci = 0; ci < nchunks; ++ci) {
+            usize beg = ci * chunk, end = min(scc.size(), beg + chunk);
+            lists.push_back(helpers.defer([&, beg, end] {
+                for (usize j = beg; j < end; ++j) list_uses(*scc[j]);
+            }));
+        }
         for (DeferredTask* t : lists) helpers.wait(t);
     };
     Vec<Vec<u32>> waves(levels);

@@ -367,48 +367,132 @@ void write_func_body(BinWriter& w, const Function& f, const UnorderedMap<const F
 }
 
 struct ParsedFuncHeader {
-    String name;
-    FuncLinkMeta meta;
+    StringView name;
+    StringView link_sym;
+    StringView disp_key;
+    StringView aux_key;
     StringView body_slice;
     ThinVec<Ty> params;
     SmallVec<Function::RetPiece, 2> ret_pieces;
     ThinVec<Function::ArgPiece> arg_pieces;
     ThinVec<u8> restrict_params;
     ThinVec<u32> deref_params;
+    Vec<Pair<u16, StringView>> fp_params;
+    u64 key_hash = 0;
     u64 target_isa = 0, low_isa = 0;
+    u32 name_off = 0, name_len = 0;
+    u32 sym_off = 0, sym_len = 0;
     u32 flags = 0;
     u32 align = 0;
     u32 sret_size = 0, late_size = 0;
     u32 decl_line = 0;
+    u32 cid_offset = 0;
+    u32 init_prio = 0;
+    i32 default_fn = -1;
     u16 attrs = 0;
     u16 dispatch_targets = 0;
+    LinkKind kind = LinkKind::Strong;
+    DispKind disp_kind = DispKind::None;
     Ty ret_ty = Ty::None;
     u8 ret_align = 1;
+    u8 self_param = 0;
     i8 dispatch_arg = -1;
     bool has_body = false;
+    bool is_main = false;
+    bool is_tu_init = false;
+    bool is_tu_tls_fini = false;
+    bool is_pure = false;
+    bool is_sret = false;
+    bool fp_noproto = false;
+    bool is_weak_undef = false;
+    bool fp_can_wide = false;
+    bool is_extern_c = false;
 };
 
 struct ParsedGlobal {
-    String name;
-    GlobalLinkMeta meta;
+    StringView name;
+    StringView link_sym;
+    StringView section_name;
     StringView data_slice;
     Vec<Global::Reloc> relocs;
+    u64 key_hash = 0;
+    u32 name_off = 0, name_len = 0;
+    u32 sym_off = 0, sym_len = 0;
     u32 size = 0, align = 8;
+    LinkKind kind = LinkKind::Strong;
     bool zero = true, tls = false, lazy_guard = false, readonly = false;
+};
+
+struct ParsedFpEntry {
+    i64 local_id = 0;
+    StringView sig_key;
+    u32 func_idx = 0;
+    bool is_weak = false;
+    bool can_wide = false;
+};
+
+struct ParsedPolyBase {
+    StringView base_key;
+    u32 offset = 0;
+    u32 cid_offset = 0;
+    bool is_public = true;
+    bool is_ambiguous = false;
+};
+
+struct ParsedPolyVOverride {
+    StringView vdisp_key;
+    u32 target_func_idx = 0;
+    i64 this_delta = 0;
+    i64 covar_delta = 0;
+    RebaseMeta rebase;
+    bool covar_is_ptr = false;
+};
+
+struct ParsedPolyClass {
+    i32 local_cid = 0;
+    StringView type_key;
+    StringView type_info_sym;
+    u32 size = 0, align = 8, cid_offset = 0;
+    i32 ddel_func_idx = -1, mdel_func_idx = -1;
+    bool has_objects = false;
+    Vec<VBaseRegionMeta> vbase_regions;
+    Vec<ParsedPolyBase> bases;
+    Vec<ParsedPolyVOverride> voverrides;
+};
+
+struct ParsedExcBase {
+    StringView base_key;
+    i64 code = 0;
+};
+
+struct ParsedExcType {
+    StringView type_key;
+    Vec<ParsedExcBase> catchable_bases;
+    i32 local_id = 0;
+    u32 header_size = 16;
+    i32 dtor_func_idx = -1;
+    bool is_ptr = false, is_void_ptr = false, ptr_const = false;
+};
+
+struct ParsedCallableInvoke {
+    StringView wrap_key;
+    i64 local_neg_id = 0;
+    u32 invoke_func_idx = 0;
 };
 
 struct ParsedUnit {
     String fallback_reason;
+    String key_buf;
     Vec<StringView> strings;
     Vec<ParsedGlobal> globals;
     Vec<ParsedFuncHeader> funcs;
     Vec<InstIdReloc> inst_relocs;
     Vec<GlobalIdReloc> global_id_relocs;
-    Vec<FpEntryMeta> fp_entries;
-    Vec<PolyClassMeta> poly_classes;
-    Vec<ExcTypeMeta> exc_types;
+    Vec<ParsedFpEntry> fp_entries;
+    Vec<ParsedPolyClass> poly_classes;
+    Vec<ParsedExcType> exc_types;
     Vec<CallableEntryMeta> callables;
-    Vec<CallableInvokeMeta> callable_invokes;
+    Vec<ParsedCallableInvoke> callable_invokes;
     Vec<WeakAddrMeta> weak_addrs;
     Vec<WeakInitMeta> weak_inits;
     Vec<Pair<u32, u32>> tu_inits;
@@ -419,6 +503,66 @@ struct ParsedUnit {
     i32 tu_tls_fini = -1;
     bool ok = false;
     bool cxx = false, has_coroutines = false, gnu_vectors = false;
+};
+
+static inline u64 hash_sym_sv(StringView s) {
+    u64 h = std::hash<StringView>{}(s);
+    return h ? h : 1;
+}
+
+template <class V>
+struct FlatSymMap {
+    struct Entry {
+        u64 hash = 0;
+        StringView key;
+        V val{};
+    };
+    Vec<Entry> tab;
+    usize used = 0;
+    void reserve(usize n) {
+        usize cap = 64;
+        while (cap < n * 2) cap <<= 1;
+        if (cap > tab.size()) rehash(cap);
+    }
+    void rehash(usize cap) {
+        Vec<Entry> next(cap);
+        usize mask = cap - 1;
+        for (Entry& e : tab) {
+            if (!e.hash) continue;
+            usize i = usize(e.hash) & mask;
+            while (next[i].hash) i = (i + 1) & mask;
+            next[i] = std::move(e);
+        }
+        tab.swap(next);
+    }
+    Pair<Entry*, bool> try_emplace(StringView key, u64 h) {
+        if ((used + 1) * 10 >= tab.size() * 7) rehash(tab.empty() ? 64 : tab.size() * 2);
+        usize mask = tab.size() - 1;
+        usize i = usize(h) & mask;
+        while (true) {
+            Entry& e = tab[i];
+            if (!e.hash) {
+                e.hash = h;
+                e.key = key;
+                ++used;
+                return {&e, true};
+            }
+            if (e.hash == h && e.key == key) return {&e, false};
+            i = (i + 1) & mask;
+        }
+    }
+    Entry* find(StringView key, u64 h) {
+        if (tab.empty()) return nullptr;
+        usize mask = tab.size() - 1;
+        usize i = usize(h) & mask;
+        while (true) {
+            Entry& e = tab[i];
+            if (!e.hash) return nullptr;
+            if (e.hash == h && e.key == key) return &e;
+            i = (i + 1) & mask;
+        }
+    }
+    Entry* find(StringView key) { return find(key, hash_sym_sv(key)); }
 };
 
 bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
@@ -444,12 +588,21 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
 
     u32 n_glob = r.u32v();
     u.globals.resize(n_glob);
+    u.key_buf.reserve(min<usize>(blob.size() / 4 + 4096, usize{2} << 20));
+    auto intern_key = [&](StringView sv, u32& off, u32& len) {
+        off = u32(u.key_buf.size());
+        len = u32(sv.size());
+        if (!sv.empty()) u.key_buf.append(sv.data(), sv.size());
+    };
     for (u32 i = 0; i < n_glob; ++i) {
         ParsedGlobal& g = u.globals[i];
-        g.name = r.str();
-        g.meta.link_sym = r.str();
-        g.meta.kind = LinkKind(r.u8v());
-        g.meta.section_name = r.str();
+        StringView nm = r.str_view();
+        StringView ls = r.str_view();
+        intern_key(nm, g.name_off, g.name_len);
+        intern_key(ls, g.sym_off, g.sym_len);
+        g.key_hash = hash_sym_sv(ls.empty() ? nm : ls);
+        g.kind = LinkKind(r.u8v());
+        g.section_name = r.str_view();
         g.size = r.u32v();
         g.align = r.u32v();
         u8 gf = r.u8v();
@@ -473,36 +626,39 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
     u.funcs.resize(n_fn);
     for (u32 i = 0; i < n_fn; ++i) {
         ParsedFuncHeader& fh = u.funcs[i];
-        fh.name = r.str();
-        fh.meta.link_sym = r.str();
-        fh.meta.kind = LinkKind(r.u8v());
-        fh.meta.disp_kind = DispKind(r.u8v());
+        StringView nm = r.str_view();
+        StringView ls = r.str_view();
+        intern_key(nm, fh.name_off, fh.name_len);
+        intern_key(ls, fh.sym_off, fh.sym_len);
+        fh.key_hash = hash_sym_sv(ls.empty() ? nm : ls);
+        fh.kind = LinkKind(r.u8v());
+        fh.disp_kind = DispKind(r.u8v());
         u16 mf = r.u16v();
-        fh.meta.is_main = (mf & (1u << 0)) != 0;
-        fh.meta.is_tu_init = (mf & (1u << 1)) != 0;
-        fh.meta.is_tu_tls_fini = (mf & (1u << 2)) != 0;
-        fh.meta.is_pure = (mf & (1u << 3)) != 0;
-        fh.meta.is_sret = (mf & (1u << 4)) != 0;
-        fh.meta.fp_noproto = (mf & (1u << 5)) != 0;
-        fh.meta.is_weak_undef = (mf & (1u << 6)) != 0;
+        fh.is_main = (mf & (1u << 0)) != 0;
+        fh.is_tu_init = (mf & (1u << 1)) != 0;
+        fh.is_tu_tls_fini = (mf & (1u << 2)) != 0;
+        fh.is_pure = (mf & (1u << 3)) != 0;
+        fh.is_sret = (mf & (1u << 4)) != 0;
+        fh.fp_noproto = (mf & (1u << 5)) != 0;
+        fh.is_weak_undef = (mf & (1u << 6)) != 0;
         fh.has_body = (mf & (1u << 7)) != 0;
-        fh.meta.fp_can_wide = (mf & (1u << 8)) != 0;
-        fh.meta.is_extern_c = (mf & (1u << 9)) != 0;
-        if (fh.meta.disp_kind != DispKind::None) {
-            fh.meta.disp_key = r.str();
-            fh.meta.aux_key = r.str();
-            fh.meta.cid_offset = r.u32v();
-            fh.meta.default_fn = r.i32v();
-            fh.meta.self_param = r.u8v();
+        fh.fp_can_wide = (mf & (1u << 8)) != 0;
+        fh.is_extern_c = (mf & (1u << 9)) != 0;
+        if (fh.disp_kind != DispKind::None) {
+            fh.disp_key = r.str_view();
+            fh.aux_key = r.str_view();
+            fh.cid_offset = r.u32v();
+            fh.default_fn = r.i32v();
+            fh.self_param = r.u8v();
         }
-        if (fh.meta.is_tu_init) fh.meta.init_prio = r.u32v();
+        if (fh.is_tu_init) fh.init_prio = r.u32v();
         if ((mf & (1u << 10)) != 0) {
             u16 nfp = r.u16v();
-            fh.meta.fp_params.reserve(nfp);
+            fh.fp_params.reserve(nfp);
             for (u16 k = 0; k < nfp; ++k) {
                 u16 pi = r.u16v();
-                String sk = r.str();
-                fh.meta.fp_params.push_back({pi, std::move(sk)});
+                StringView sk = r.str_view();
+                fh.fp_params.push_back({pi, sk});
             }
         }
 
@@ -572,10 +728,10 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
     u32 n_fp = r.u32v();
     u.fp_entries.resize(n_fp);
     for (u32 i = 0; i < n_fp; ++i) {
-        FpEntryMeta& fp = u.fp_entries[i];
+        ParsedFpEntry& fp = u.fp_entries[i];
         fp.local_id = r.i64v();
         fp.func_idx = r.u32v();
-        fp.sig_key = r.str();
+        fp.sig_key = r.str_view();
         u8 ff = r.u8v();
         fp.is_weak = (ff & 1u) != 0;
         fp.can_wide = (ff & 2u) != 0;
@@ -584,10 +740,10 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
     u32 n_pc = r.u32v();
     u.poly_classes.resize(n_pc);
     for (u32 i = 0; i < n_pc; ++i) {
-        PolyClassMeta& pc = u.poly_classes[i];
+        ParsedPolyClass& pc = u.poly_classes[i];
         pc.local_cid = r.i32v();
-        pc.type_key = r.str();
-        pc.type_info_sym = r.str();
+        pc.type_key = r.str_view();
+        pc.type_info_sym = r.str_view();
         pc.size = r.u32v();
         pc.align = r.u32v();
         pc.cid_offset = r.u32v();
@@ -604,7 +760,7 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
         u32 nb = r.u32v();
         pc.bases.resize(nb);
         for (u32 k = 0; k < nb; ++k) {
-            pc.bases[k].base_key = r.str();
+            pc.bases[k].base_key = r.str_view();
             pc.bases[k].offset = r.u32v();
             pc.bases[k].cid_offset = r.u32v();
             u8 bf = r.u8v();
@@ -614,7 +770,7 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
         u32 nv = r.u32v();
         pc.voverrides.resize(nv);
         for (u32 k = 0; k < nv; ++k) {
-            pc.voverrides[k].vdisp_key = r.str();
+            pc.voverrides[k].vdisp_key = r.str_view();
             pc.voverrides[k].target_func_idx = r.u32v();
             pc.voverrides[k].this_delta = r.i64v();
             pc.voverrides[k].covar_delta = r.i64v();
@@ -635,9 +791,9 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
     u32 n_et = r.u32v();
     u.exc_types.resize(n_et);
     for (u32 i = 0; i < n_et; ++i) {
-        ExcTypeMeta& et = u.exc_types[i];
+        ParsedExcType& et = u.exc_types[i];
         et.local_id = r.i32v();
-        et.type_key = r.str();
+        et.type_key = r.str_view();
         et.header_size = r.u32v();
         u8 ef = r.u8v();
         et.is_ptr = (ef & 1u) != 0;
@@ -647,7 +803,7 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
         u32 nb = r.u32v();
         et.catchable_bases.resize(nb);
         for (u32 k = 0; k < nb; ++k) {
-            et.catchable_bases[k].base_key = r.str();
+            et.catchable_bases[k].base_key = r.str_view();
             et.catchable_bases[k].code = r.i64v();
         }
     }
@@ -678,7 +834,7 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
     u32 n_ci = r.u32v();
     u.callable_invokes.resize(n_ci);
     for (u32 i = 0; i < n_ci; ++i) {
-        u.callable_invokes[i].wrap_key = r.str();
+        u.callable_invokes[i].wrap_key = r.str_view();
         u.callable_invokes[i].local_neg_id = r.i64v();
         u.callable_invokes[i].invoke_func_idx = r.u32v();
     }
@@ -691,14 +847,25 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
     }
 
     u.ok = !r.bad;
+    if (u.ok) {
+        const char* kb = u.key_buf.data();
+        for (ParsedGlobal& g : u.globals) {
+            g.name = StringView(kb + g.name_off, g.name_len);
+            g.link_sym = StringView(kb + g.sym_off, g.sym_len);
+        }
+        for (ParsedFuncHeader& fh : u.funcs) {
+            fh.name = StringView(kb + fh.name_off, fh.name_len);
+            fh.link_sym = StringView(kb + fh.sym_off, fh.sym_len);
+        }
+    }
     return u.ok;
 }
 
-Function* alloc_func_shell(const ParsedFuncHeader& fh, const String& unique_name) {
+Function* alloc_func_shell(ParsedFuncHeader& fh, StringView unique_name) {
     Function* f = arena().make<Function>();
-    f->name = unique_name;
+    f->name = String(unique_name);
     f->ret_ty = fh.ret_ty;
-    f->params = fh.params;
+    f->params = std::move(fh.params);
     unpack_func_flags(*f, fh.flags);
     f->attrs = fh.attrs;
     f->align = fh.align;
@@ -710,12 +877,19 @@ Function* alloc_func_shell(const ParsedFuncHeader& fh, const String& unique_name
     f->dispatch_arg = fh.dispatch_arg;
     f->dispatch_targets = fh.dispatch_targets;
     f->decl_line = fh.decl_line;
-    f->ret_pieces = fh.ret_pieces;
-    f->arg_pieces = fh.arg_pieces;
-    f->restrict_params = fh.restrict_params;
-    f->deref_params = fh.deref_params;
+    f->ret_pieces = std::move(fh.ret_pieces);
+    f->arg_pieces = std::move(fh.arg_pieces);
+    f->restrict_params = std::move(fh.restrict_params);
+    f->deref_params = std::move(fh.deref_params);
     return f;
 }
+
+struct MatEdges {
+    Function** callees = nullptr;
+    i32* globs = nullptr;
+    i32* strs = nullptr;
+    u32 n_callees = 0, n_globs = 0, n_strs = 0;
+};
 
 struct RemapCtx {
     const Vec<Function*>* fn_map = nullptr;
@@ -727,6 +901,8 @@ struct RemapCtx {
     const UnorderedMap<i64, i64>* call_id_map = nullptr;
     const ParsedUnit* pu = nullptr;
     Vec<Pair<Inst*, i64>>* fp_consts = nullptr;
+    u8* has_ext_call = nullptr;
+    MatEdges* edges = nullptr;
 };
 
 bool materialize_func_body(Function* f, const ParsedFuncHeader& fh, u32 local_fn_idx, const RemapCtx& ctx) {
@@ -781,6 +957,9 @@ bool materialize_func_body(Function* f, const ParsedFuncHeader& fh, u32 local_fn
     };
     Vec<PendingOps> pending;
     pending.reserve(usize(f->next_id));
+    thread_local Vec<Function*> tl_callees;
+    thread_local Vec<i32> tl_globs, tl_strs;
+    if (ctx.edges) tl_callees.clear(), tl_globs.clear(), tl_strs.clear();
 
     for (u32 bi = 0; bi < n_blk; ++bi) {
         Block* b = f->blocks[bi];
@@ -811,21 +990,31 @@ bool materialize_func_body(Function* f, const ParsedFuncHeader& fh, u32 local_fn
             if (inst->op == Op::Call) {
                 u64 lidx = r.u64v();
                 inst->callee = lidx < ctx.fn_map->size() ? (*ctx.fn_map)[usize(lidx)] : nullptr;
+                if (inst->callee) {
+                    if (ctx.has_ext_call && inst->callee->external_import) *ctx.has_ext_call = 1;
+                    if (ctx.edges && !inst->callee->external_import) tl_callees.push_back(inst->callee);
+                }
             } else {
                 inst->imm = r.i64v();
                 if (inst->op == Op::GlobalAddr || (inst->op == Op::VConst && inst->imm >= 0)) {
                     if (inst->imm >= 0 && usize(inst->imm) < ctx.glob_map->size())
                         inst->imm = (*ctx.glob_map)[usize(inst->imm)];
+                    if (ctx.edges && inst->op == Op::GlobalAddr && inst->imm >= 0)
+                        tl_globs.push_back(i32(inst->imm));
                 } else if (inst->op == Op::StrAddr) {
                     if (inst->imm >= 0 && usize(inst->imm) < ctx.str_map->size())
                         inst->imm = (*ctx.str_map)[usize(inst->imm)];
+                    if (ctx.edges && inst->imm >= 0) tl_strs.push_back(i32(inst->imm));
                 } else if (inst->op == Op::Syscall
                            && (asm_imm_kind(inst->imm) == AsmOp::Blob || asm_imm_kind(inst->imm) == AsmOp::NakedBlob)) {
                     i64 arg = asm_imm_arg(inst->imm);
                     i64 dual = arg & asm_blob_dual;
                     i64 raw = arg & ~asm_blob_dual;
-                    if (raw >= 0 && usize(raw) < ctx.str_map->size())
-                        inst->imm = asm_imm(asm_imm_kind(inst->imm), i64((*ctx.str_map)[usize(raw)]) | dual);
+                    if (raw >= 0 && usize(raw) < ctx.str_map->size()) {
+                        i32 mapped = (*ctx.str_map)[usize(raw)];
+                        inst->imm = asm_imm(asm_imm_kind(inst->imm), i64(mapped) | dual);
+                        if (ctx.edges && mapped >= 0) tl_strs.push_back(mapped);
+                    }
                 } else if (inst->op == Op::Syscall && asm_imm_kind(inst->imm) == AsmOp::ConstantP) {
                     f->constant_p = true;
                 }
@@ -839,6 +1028,23 @@ bool materialize_func_body(Function* f, const ParsedFuncHeader& fh, u32 local_fn
         }
     }
     if (r.bad) return false;
+    if (ctx.edges) {
+        if (!tl_callees.empty()) {
+            ctx.edges->n_callees = u32(tl_callees.size());
+            ctx.edges->callees = static_cast<Function**>(arena().alloc(tl_callees.size() * sizeof(Function*), alignof(Function*)));
+            std::memcpy(ctx.edges->callees, tl_callees.data(), tl_callees.size() * sizeof(Function*));
+        }
+        if (!tl_globs.empty()) {
+            ctx.edges->n_globs = u32(tl_globs.size());
+            ctx.edges->globs = static_cast<i32*>(arena().alloc(tl_globs.size() * sizeof(i32), alignof(i32)));
+            std::memcpy(ctx.edges->globs, tl_globs.data(), tl_globs.size() * sizeof(i32));
+        }
+        if (!tl_strs.empty()) {
+            ctx.edges->n_strs = u32(tl_strs.size());
+            ctx.edges->strs = static_cast<i32*>(arena().alloc(tl_strs.size() * sizeof(i32), alignof(i32)));
+            std::memcpy(ctx.edges->strs, tl_strs.data(), tl_strs.size() * sizeof(i32));
+        }
+    }
 
     for (const PendingOps& po : pending) {
         po.inst->ops.reserve(po.op_ids.size());
@@ -1822,14 +2028,20 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         u32 def_unit = UINT32_MAX;
         u32 def_local = UINT32_MAX;
     };
-    UnorderedMap<String, GlobalWinner> glob_sym;
+    FlatSymMap<GlobalWinner> glob_sym;
+    {
+        usize est_g = 0;
+        for (const ParsedUnit& pu : units) est_g += pu.globals.size();
+        glob_sym.reserve(min(est_g, usize{262144}) + 64);
+        out.globals.reserve(min(est_g, usize{262144}) + 64);
+    }
     Vec<Vec<i32>> glob_maps(n_units);
     struct GlobSrc {
         u32 unit;
         u32 local;
     };
     Vec<GlobSrc> glob_srcs;
-    UnorderedMap<String, Vec<i32>> sections;
+    UnorderedMap<StringView, Vec<i32>> sections;
 
     auto glob_rank = [](LinkKind k) -> int {
         switch (k) {
@@ -1848,10 +2060,10 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         glob_maps[u].resize(pu.globals.size(), -1);
         for (usize g = 0; g < pu.globals.size(); ++g) {
             const ParsedGlobal& pg = pu.globals[g];
-            if (pg.meta.kind == LinkKind::Internal) {
+            if (pg.kind == LinkKind::Internal) {
                 i32 idx = i32(out.globals.size());
                 Global ng;
-                ng.name = "__tu" + std::to_string(u) + "." + std::to_string(g) + "." + pg.name;
+                ng.name = "__tu" + std::to_string(u) + "." + std::to_string(g) + "." + String(pg.name);
                 ng.size = pg.size;
                 ng.align = pg.align;
                 ng.zero = pg.zero;
@@ -1865,15 +2077,15 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 out.globals.push_back(std::move(ng));
                 glob_srcs.push_back({u32(u), u32(g)});
                 glob_maps[u][g] = idx;
-                if (!pg.meta.section_name.empty()) sections[pg.meta.section_name].push_back(idx);
+                if (!pg.section_name.empty()) sections[pg.section_name].push_back(idx);
                 continue;
             }
-            const String& key = pg.meta.link_sym.empty() ? pg.name : pg.meta.link_sym;
-            auto [it, fresh] = glob_sym.try_emplace(key);
+            StringView key = pg.link_sym.empty() ? pg.name : pg.link_sym;
+            auto [e, fresh] = glob_sym.try_emplace(key, pg.key_hash);
             if (fresh) {
                 i32 idx = i32(out.globals.size());
                 Global ng;
-                ng.name = pg.name;
+                ng.name = String(pg.name);
                 ng.size = pg.size;
                 ng.align = pg.align;
                 ng.zero = pg.zero;
@@ -1886,14 +2098,14 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 out.lazy_guards |= ng.lazy_guard;
                 out.globals.push_back(std::move(ng));
                 glob_srcs.push_back({u32(u), u32(g)});
-                it->second = {idx, pg.meta.kind, u32(u), u32(g)};
-                if (!pg.meta.section_name.empty()) sections[pg.meta.section_name].push_back(idx);
+                e->val = {idx, pg.kind, u32(u), u32(g)};
+                if (!pg.section_name.empty()) sections[pg.section_name].push_back(idx);
             } else {
-                GlobalWinner& gw = it->second;
-                if (gw.kind == LinkKind::Strong && pg.meta.kind == LinkKind::Strong) {
+                GlobalWinner& gw = e->val;
+                if (gw.kind == LinkKind::Strong && pg.kind == LinkKind::Strong) {
                     fatal("multiple definition of global '{}'", key);
                 }
-                int r_new = glob_rank(pg.meta.kind), r_old = glob_rank(gw.kind);
+                int r_new = glob_rank(pg.kind), r_old = glob_rank(gw.kind);
                 bool better_init = r_new == r_old && r_new != 4
                     && out.globals[usize(gw.out_idx)].zero
                     && units[gw.def_unit].globals[gw.def_local].relocs.empty()
@@ -1911,33 +2123,36 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                         ng.data.assign(reinterpret_cast<const u8*>(pg.data_slice.data()),
                                        reinterpret_cast<const u8*>(pg.data_slice.data()) + pg.data_slice.size());
                     out.lazy_guards |= ng.lazy_guard;
-                    gw.kind = pg.meta.kind;
+                    gw.kind = pg.kind;
                     gw.def_unit = u32(u);
                     gw.def_local = u32(g);
                     glob_srcs[usize(gw.out_idx)] = {u32(u), u32(g)};
                 }
             }
-            glob_maps[u][g] = it->second.out_idx;
+            glob_maps[u][g] = e->val.out_idx;
         }
     }
 
     // Track exc_flag global and resolve external native globals.
     if (opts.native_syms || opts.export_extern_c || opts.allow_unresolved_extern_c) {
-        for (const auto& [key, gw] : glob_sym) {
+        for (const auto& ent : glob_sym.tab) {
+            if (!ent.hash) continue;
+            StringView key = ent.key;
+            const GlobalWinner& gw = ent.val;
             Global& ng = out.globals[usize(gw.out_idx)];
             if (gw.kind == LinkKind::ExternDecl && (opts.native_syms || opts.allow_unresolved_extern_c)) {
                 u64 sz = 0;
                 bool matched = false;
                 if (opts.native_syms) {
-                    if (auto it = opts.native_syms->find(key); it != opts.native_syms->end())
+                    if (auto it = opts.native_syms->find(String(key)); it != opts.native_syms->end())
                         matched = true, sz = it->second.second;
                 }
                 if (!matched && opts.allow_unresolved_extern_c && !key.empty() && !key.starts_with("__ftl")
-                    && key.find_first_of(":<>() ") == String::npos) {
+                    && key.find_first_of(":<>() ") == StringView::npos) {
                     matched = true;
                 }
                 if (matched) {
-                    ng.name = key;
+                    ng.name = String(key);
                     ng.external_import = true;
                     ng.size = max(ng.size, u32(sz));
                     ng.zero = true;
@@ -1945,22 +2160,25 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 }
             } else if (opts.export_extern_c && (gw.kind == LinkKind::Strong || gw.kind == LinkKind::Weak)
                        && !ng.tls && !ng.lazy_guard && !key.empty() && !key.starts_with("__")
-                       && !key.starts_with(".") && key.find_first_of(":<>() ") == String::npos
+                       && !key.starts_with(".") && key.find_first_of(":<>() ") == StringView::npos
                        && key != "environ" && key != "stdin" && key != "stdout" && key != "stderr"
                        && key != "errno" && key != "optarg" && key != "optind" && key != "opterr"
                        && key != "optopt" && key != "tzname" && key != "timezone" && key != "daylight") {
-                ng.name = key;
+                ng.name = String(key);
                 ng.external_export = true;
             }
         }
     }
     Vec<String> undef_global_sym(out.globals.size());
-    for (const auto& [key, gw] : glob_sym) {
+    for (const auto& ent : glob_sym.tab) {
+        if (!ent.hash) continue;
+        StringView key = ent.key;
+        const GlobalWinner& gw = ent.val;
         if (gw.kind == LinkKind::ExternDecl && !out.globals[usize(gw.out_idx)].external_import
             && !key.empty() && !key.starts_with("__start_") && !key.starts_with("__stop_")
             && !key.starts_with("__ftl_") && key != "environ" && key != "stdin" && key != "stdout"
             && key != "stderr" && key != "errno") {
-            undef_global_sym[usize(gw.out_idx)] = key;
+            undef_global_sym[usize(gw.out_idx)] = String(key);
         }
     }
     for (usize u = 0; u < n_units; ++u) {
@@ -1978,7 +2196,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         u32 def_local = UINT32_MAX;
         bool has_body = false;
         bool is_extern_c = false;
-        Vec<Pair<u16, String>> fp_params;
+        Vec<Pair<u16, StringView>> fp_params;
     };
     auto fn_rank = [&](LinkKind k, bool has_body, usize unit_idx) -> int {
         if (!has_body && k != LinkKind::Dispatcher) return k == LinkKind::WeakUndef ? 0 : 1;
@@ -1992,7 +2210,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         }
     };
 
-    UnorderedMap<String, FuncWinner> fn_sym;
+    FlatSymMap<FuncWinner> fn_sym;
     Vec<Vec<Function*>> fn_maps(n_units);
     struct BodyJob {
         Function* fn;
@@ -2001,11 +2219,18 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
     };
     Vec<BodyJob> body_jobs;
     Vec<Function*> all_out_funcs;
+    {
+        usize est_f = 0;
+        for (const ParsedUnit& pu : units) est_f += pu.funcs.size();
+        fn_sym.reserve(min(est_f, usize{1048576}) + 64);
+        all_out_funcs.reserve(min(est_f, usize{1048576}) + 64);
+        body_jobs.reserve(min(est_f, usize{1048576}) + 64);
+    }
 
     struct DispRecord {
         Function* fn = nullptr;
-        String disp_key;
-        String aux_key;
+        StringView disp_key;
+        StringView aux_key;
         u32 cid_offset = 0;
         u32 default_unit = UINT32_MAX;
         i32 default_local = -1;
@@ -2015,7 +2240,8 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         bool fp_noproto = false;
         bool fp_can_wide = false;
     };
-    UnorderedMap<String, DispRecord> disp_map;
+    UnorderedMap<StringView, DispRecord> disp_map;
+    disp_map.reserve(4096);
     Function* main_fn = nullptr;
     Function* pure_virt_fn = nullptr;
     Function* free_fn = nullptr;
@@ -2024,87 +2250,122 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
     Vec<Pair<u32, Function*>> all_tu_inits;
     Vec<Function*> all_tu_tls_finis;
 
-    auto tu_key = [](usize u, const String& k) -> String {
-        bool local = k.find("(anonymous") != String::npos || k.find("__lambda") != String::npos
-            || k.find("::(") != String::npos;
-        if (!local)
-            for (usize p = k.find('@'); p != String::npos; p = k.find('@', p + 1))
-                if (p + 1 < k.size() && k[p + 1] >= '0' && k[p + 1] <= '9'
-                    && !(p >= 13 && k.substr(p - 13, 13) == "__anon_struct")) {
-                    local = true;
-                    break;
-                }
-        if (local) return "@tu" + std::to_string(u) + "::" + k;
-        return k;
+    auto arena_copy_sv = [](StringView s) -> StringView {
+        if (s.empty()) return {};
+        char* p = static_cast<char*>(arena().alloc(s.size(), 1));
+        std::memcpy(p, s.data(), s.size());
+        return StringView(p, s.size());
+    };
+    auto is_local_key = [](StringView k) -> bool {
+        if (k.find("(anonymous") != StringView::npos || k.find("__lambda") != StringView::npos
+            || k.find("::(") != StringView::npos)
+            return true;
+        for (usize p = k.find('@'); p != StringView::npos; p = k.find('@', p + 1))
+            if (p + 1 < k.size() && k[p + 1] >= '0' && k[p + 1] <= '9'
+                && !(p >= 13 && k.substr(p - 13, 13) == "__anon_struct"))
+                return true;
+        return false;
+    };
+    String tu_key_tmp, dkey_buf, uname_buf;
+    auto tu_key_view = [&](usize u, StringView k, String& scratch) -> StringView {
+        if (!is_local_key(k)) return k;
+        scratch.clear();
+        scratch += "@tu";
+        scratch += std::to_string(u);
+        scratch += "::";
+        scratch.append(k.data(), k.size());
+        return StringView(scratch);
+    };
+    auto tu_key_intern = [&](usize u, StringView k) -> StringView {
+        if (!is_local_key(k)) return k;
+        return arena_copy_sv(tu_key_view(u, k, tu_key_tmp));
     };
 
     for (usize u = 0; u < n_units; ++u) {
-        const ParsedUnit& pu = units[u];
+        ParsedUnit& pu = units[u];
         fn_maps[u].resize(pu.funcs.size(), nullptr);
         for (usize f = 0; f < pu.funcs.size(); ++f) {
-            const ParsedFuncHeader& fh = pu.funcs[f];
-            if (fh.meta.kind == LinkKind::Dispatcher) {
-                bool qual_disp = fh.meta.disp_kind != DispKind::FpPtr && fh.meta.disp_kind != DispKind::FpWrap
-                    && fh.meta.disp_kind != DispKind::CallableMgr && fh.meta.disp_kind != DispKind::FpWide;
-                String dk = qual_disp ? tu_key(u, fh.meta.disp_key) : fh.meta.disp_key;
-                String ak = qual_disp ? tu_key(u, fh.meta.aux_key) : fh.meta.aux_key;
-                String dkey = std::to_string(u8(fh.meta.disp_kind)) + ":" + dk + "\x1f" + ak;
-                auto [it, fresh] = disp_map.try_emplace(dkey);
-                if (fresh) {
+            ParsedFuncHeader& fh = pu.funcs[f];
+            if (fh.kind == LinkKind::Dispatcher) {
+                bool qual_disp = fh.disp_kind != DispKind::FpPtr && fh.disp_kind != DispKind::FpWrap
+                    && fh.disp_kind != DispKind::CallableMgr && fh.disp_kind != DispKind::FpWide;
+                StringView dk = qual_disp ? tu_key_view(u, fh.disp_key, tu_key_tmp) : fh.disp_key;
+                String aux_tmp;
+                StringView ak = qual_disp ? tu_key_view(u, fh.aux_key, aux_tmp) : fh.aux_key;
+                dkey_buf.clear();
+                dkey_buf += std::to_string(u8(fh.disp_kind));
+                dkey_buf.push_back(':');
+                dkey_buf.append(dk.data(), dk.size());
+                dkey_buf.push_back('\x1f');
+                dkey_buf.append(ak.data(), ak.size());
+                auto it = disp_map.find(StringView(dkey_buf));
+                if (it == disp_map.end()) {
+                    StringView stable_dkey = arena_copy_sv(dkey_buf);
+                    StringView stable_dk = (dk.data() == fh.disp_key.data()) ? fh.disp_key : arena_copy_sv(dk);
+                    StringView stable_ak = (ak.data() == fh.aux_key.data()) ? fh.aux_key : arena_copy_sv(ak);
                     Function* df = alloc_func_shell(fh, fh.name);
                     all_out_funcs.push_back(df);
-                    DispRecord& dr = it->second;
+                    DispRecord& dr = disp_map[stable_dkey];
                     dr.fn = df;
-                    dr.kind = fh.meta.disp_kind;
-                    dr.disp_key = dk;
-                    dr.aux_key = ak;
-                    dr.cid_offset = fh.meta.cid_offset;
-                    dr.self_param = fh.meta.self_param;
-                    dr.is_pure = fh.meta.is_pure;
-                    dr.fp_noproto = fh.meta.fp_noproto;
-                    dr.fp_can_wide = fh.meta.fp_can_wide;
-                    if (fh.meta.disp_kind == DispKind::FpWide)
-                        fp_wide_fn[fh.meta.disp_key == "f" ? 1 : 0] = df;
-                    if (fh.meta.default_fn >= 0) {
+                    dr.kind = fh.disp_kind;
+                    dr.disp_key = stable_dk;
+                    dr.aux_key = stable_ak;
+                    dr.cid_offset = fh.cid_offset;
+                    dr.self_param = fh.self_param;
+                    dr.is_pure = fh.is_pure;
+                    dr.fp_noproto = fh.fp_noproto;
+                    dr.fp_can_wide = fh.fp_can_wide;
+                    if (fh.disp_kind == DispKind::FpWide)
+                        fp_wide_fn[fh.disp_key == "f" ? 1 : 0] = df;
+                    if (fh.default_fn >= 0) {
                         dr.default_unit = u32(u);
-                        dr.default_local = fh.meta.default_fn;
+                        dr.default_local = fh.default_fn;
                     }
-                } else if (it->second.default_local < 0 && fh.meta.default_fn >= 0) {
-                    it->second.default_unit = u32(u);
-                    it->second.default_local = fh.meta.default_fn;
+                    fn_maps[u][f] = df;
+                } else {
+                    if (it->second.default_local < 0 && fh.default_fn >= 0) {
+                        it->second.default_unit = u32(u);
+                        it->second.default_local = fh.default_fn;
+                    }
+                    fn_maps[u][f] = it->second.fn;
                 }
-                fn_maps[u][f] = it->second.fn;
                 continue;
             }
-            if (fh.meta.kind == LinkKind::Internal) {
-                String uname = "__tu" + std::to_string(u) + "." + std::to_string(f) + "." + fh.name;
-                Function* nf = alloc_func_shell(fh, uname);
+            if (fh.kind == LinkKind::Internal) {
+                uname_buf.clear();
+                uname_buf += "__tu";
+                uname_buf += std::to_string(u);
+                uname_buf.push_back('.');
+                uname_buf += std::to_string(f);
+                uname_buf.push_back('.');
+                uname_buf.append(fh.name.data(), fh.name.size());
+                Function* nf = alloc_func_shell(fh, uname_buf);
                 all_out_funcs.push_back(nf);
                 fn_maps[u][f] = nf;
                 if (fh.has_body) body_jobs.push_back({nf, u32(u), u32(f)});
                 continue;
             }
-            const String& key = fh.meta.link_sym.empty() ? fh.name : fh.meta.link_sym;
-            auto [it, fresh] = fn_sym.try_emplace(key);
+            StringView key = fh.link_sym.empty() ? fh.name : fh.link_sym;
+            auto [e, fresh] = fn_sym.try_emplace(key, fh.key_hash);
             if (fresh) {
                 Function* nf = alloc_func_shell(fh, fh.name);
                 all_out_funcs.push_back(nf);
-                it->second = {nf, fh.meta.kind, u32(u), u32(f), fh.has_body, fh.meta.is_extern_c, fh.meta.fp_params};
-                if (fh.meta.is_main && fh.has_body) main_fn = nf;
+                e->val = {nf, fh.kind, u32(u), u32(f), fh.has_body, fh.is_extern_c, std::move(fh.fp_params)};
+                if (fh.is_main && fh.has_body) main_fn = nf;
             } else {
-                FuncWinner& fw = it->second;
-                fw.is_extern_c |= fh.meta.is_extern_c;
-                if (fw.fp_params.empty() && !fh.meta.fp_params.empty()) fw.fp_params = fh.meta.fp_params;
-                if (fw.kind == LinkKind::Strong && fw.has_body && fh.meta.kind == LinkKind::Strong && fh.has_body) {
+                FuncWinner& fw = e->val;
+                fw.is_extern_c |= fh.is_extern_c;
+                if (fw.fp_params.empty() && !fh.fp_params.empty()) fw.fp_params = std::move(fh.fp_params);
+                if (fw.kind == LinkKind::Strong && fw.has_body && fh.kind == LinkKind::Strong && fh.has_body) {
                     fatal("multiple definition of '{}'", key);
                 }
-                int r_new = fn_rank(fh.meta.kind, fh.has_body, u);
+                int r_new = fn_rank(fh.kind, fh.has_body, u);
                 int r_old = fn_rank(fw.kind, fw.has_body, fw.def_unit);
                 if (r_new > r_old) {
                     // Adopt winning definition's attributes & ABI metadata.
                     Function* nf = fw.fn;
                     nf->ret_ty = fh.ret_ty;
-                    nf->params = fh.params;
+                    nf->params = std::move(fh.params);
                     unpack_func_flags(*nf, fh.flags);
                     nf->attrs = fh.attrs;
                     nf->align = fh.align;
@@ -2113,46 +2374,49 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                     nf->sret_size = fh.sret_size;
                     nf->late_size = fh.late_size;
                     nf->ret_align = fh.ret_align;
-                    nf->ret_pieces = fh.ret_pieces;
-                    nf->arg_pieces = fh.arg_pieces;
-                    nf->restrict_params = fh.restrict_params;
-                    nf->deref_params = fh.deref_params;
-                    fw.kind = fh.meta.kind;
+                    nf->ret_pieces = std::move(fh.ret_pieces);
+                    nf->arg_pieces = std::move(fh.arg_pieces);
+                    nf->restrict_params = std::move(fh.restrict_params);
+                    nf->deref_params = std::move(fh.deref_params);
+                    fw.kind = fh.kind;
                     fw.def_unit = u32(u);
                     fw.def_local = u32(f);
                     fw.has_body = fh.has_body;
-                    if (fh.meta.is_main && fh.has_body) main_fn = nf;
+                    if (fh.is_main && fh.has_body) main_fn = nf;
                 }
             }
-            fn_maps[u][f] = it->second.fn;
+            fn_maps[u][f] = e->val.fn;
         }
     }
 
-    UnorderedMap<const Function*, Vec<Pair<u16, String>>> ext_fp_params;
+    UnorderedMap<const Function*, Vec<Pair<u16, StringView>>> ext_fp_params;
     bool any_external_import = false;
     // Add winning non-internal function bodies to body_jobs.
-    for (const auto& [key, fw] : fn_sym) {
+    for (auto& ent : fn_sym.tab) {
+        if (!ent.hash) continue;
+        StringView key = ent.key;
+        FuncWinner& fw = ent.val;
         if (fw.has_body) {
             body_jobs.push_back({fw.fn, fw.def_unit, fw.def_local});
             fw.fn->undefined = false;
             fw.fn->c_linkage = fw.is_extern_c;
             if (opts.export_extern_c && fw.is_extern_c && fw.kind != LinkKind::Runtime && !fw.fn->is_runtime
                 && fw.fn != main_fn && !key.starts_with("__ftl") && !key.starts_with("__tu")) {
-                fw.fn->name = key;
+                fw.fn->name = String(key);
                 fw.fn->external_export = true;
             }
         } else if ((opts.native_syms || opts.allow_unresolved_extern_c)
-                   && (fw.is_extern_c || key.find_first_of(":<>() ") == String::npos)
-                   && ((opts.native_syms && opts.native_syms->contains(key))
+                   && (fw.is_extern_c || key.find_first_of(":<>() ") == StringView::npos)
+                   && ((opts.native_syms && opts.native_syms->contains(String(key)))
                        || (opts.allow_unresolved_extern_c && !fw.fn->is_runtime && !key.empty()
-                           && !key.starts_with("__ftl") && key.find_first_of(":<>() ") == String::npos))) {
-            fw.fn->name = key;
+                           && !key.starts_with("__ftl") && key.find_first_of(":<>() ") == StringView::npos))) {
+            fw.fn->name = String(key);
             fw.fn->external_import = true;
             fw.fn->undefined = false;
             fw.fn->keeps_exc_flag = true;
             fw.fn->exc_entry_clear = false;
             any_external_import = true;
-            if (!fw.fp_params.empty()) ext_fp_params[fw.fn] = fw.fp_params;
+            if (!fw.fp_params.empty()) ext_fp_params[fw.fn] = std::move(fw.fp_params);
             if (fw.fn->reg_ret) out.has_external_reg_ret = true;
         } else if (fw.kind == LinkKind::WeakUndef) {
             fw.fn->undefined = true;
@@ -2177,14 +2441,14 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
     Vec<UnorderedMap<i64, i64>> fp_id_maps(n_units);
     UnorderedMap<const Function*, i64> fn_to_gid;
     UnorderedMap<i64, Function*> gid_to_fn;
-    UnorderedMap<String, Vec<Pair<i64, Function*>>> fp_by_sig;
-    UnorderedMap<String, UnorderedSet<i64>> fp_sig_seen;
+    UnorderedMap<StringView, Vec<Pair<i64, Function*>>> fp_by_sig;
+    UnorderedMap<StringView, UnorderedSet<i64>> fp_sig_seen;
     Vec<Pair<i64, Function*>> fp_wide_arms;
     UnorderedSet<i64> fp_wide_seen;
     i64 next_fp_id = first_fn_id;
 
     for (usize u = 0; u < n_units; ++u) {
-        for (const FpEntryMeta& fe : units[u].fp_entries) {
+        for (const ParsedFpEntry& fe : units[u].fp_entries) {
             if (fe.func_idx >= fn_maps[u].size()) continue;
             Function* target = fn_maps[u][fe.func_idx];
             if (!target) continue;
@@ -2210,7 +2474,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
     // 2d2. Assign global Callable IDs (negative, preserving bit 0 parity: even=inline, odd=heap).
     Vec<UnorderedMap<i64, i64>> call_id_maps(n_units);
     Vec<Pair<i64, Function*>> callable_mgr_arms;
-    UnorderedMap<String, Vec<Pair<i64, Function*>>> callable_inv_by_wk;
+    UnorderedMap<StringView, Vec<Pair<i64, Function*>>> callable_inv_by_wk;
     i64 next_call_seq = 0;
     for (usize u = 0; u < n_units; ++u) {
         for (const CallableEntryMeta& ce : units[u].callables) {
@@ -2220,7 +2484,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             if (ce.mgr_func_idx >= 0 && usize(ce.mgr_func_idx) < fn_maps[u].size() && fn_maps[u][usize(ce.mgr_func_idx)])
                 callable_mgr_arms.push_back({gcid, fn_maps[u][usize(ce.mgr_func_idx)]});
         }
-        for (const CallableInvokeMeta& ci : units[u].callable_invokes) {
+        for (const ParsedCallableInvoke& ci : units[u].callable_invokes) {
             if (ci.invoke_func_idx >= fn_maps[u].size()) continue;
             Function* inv = fn_maps[u][ci.invoke_func_idx];
             if (!inv) continue;
@@ -2232,12 +2496,18 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
 
     // 2e. Assign global Polymorphic Class IDs (`class_id`) across all TUs.
     Vec<UnorderedMap<i32, i32>> cid_maps(n_units);
-    UnorderedMap<String, i32> class_to_cid;
+    UnorderedMap<StringView, i32> class_to_cid;
+    struct MergedPolyBase {
+        u32 offset = 0;
+        u32 cid_offset = 0;
+        bool is_public = true;
+        bool is_ambiguous = false;
+    };
     struct MergedPolyClass {
-        String type_key;
-        String type_info_sym;
-        UnorderedMap<String, PolyBaseMeta> bases;
-        UnorderedMap<String, VArm> voverrides;
+        StringView type_key;
+        StringView type_info_sym;
+        UnorderedMap<StringView, MergedPolyBase> bases;
+        UnorderedMap<StringView, VArm> voverrides;
         Vec<VBaseRegionMeta> vbase_regions;
         Function* ddel_fn = nullptr;
         Function* mdel_fn = nullptr;
@@ -2248,22 +2518,30 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         bool has_objects = false;
     };
     Vec<MergedPolyClass> merged_poly;
+    class_to_cid.reserve(16384);
+    merged_poly.reserve(16384);
 
     for (usize u = 0; u < n_units; ++u) {
-        for (const PolyClassMeta& pc : units[u].poly_classes) {
-            String ptk = tu_key(u, pc.type_key);
-            auto [it, fresh] = class_to_cid.try_emplace(ptk, i32(merged_poly.size()) + 1);
-            if (fresh) {
+        if (!units[u].poly_classes.empty()) cid_maps[u].reserve(units[u].poly_classes.size() * 2);
+        for (const ParsedPolyClass& pc : units[u].poly_classes) {
+            StringView ptk_v = tu_key_view(u, pc.type_key, tu_key_tmp);
+            auto it = class_to_cid.find(ptk_v);
+            i32 gcid;
+            if (it == class_to_cid.end()) {
+                StringView stable_ptk = (ptk_v.data() == pc.type_key.data()) ? pc.type_key : arena_copy_sv(ptk_v);
+                gcid = i32(merged_poly.size()) + 1;
+                class_to_cid.emplace(stable_ptk, gcid);
                 MergedPolyClass mpc;
-                mpc.cid = it->second;
-                mpc.type_key = ptk;
+                mpc.cid = gcid;
+                mpc.type_key = stable_ptk;
                 mpc.size = pc.size;
                 mpc.align = pc.align;
                 mpc.cid_offset = pc.cid_offset;
                 mpc.vbase_regions = pc.vbase_regions;
                 merged_poly.push_back(std::move(mpc));
+            } else {
+                gcid = it->second;
             }
-            i32 gcid = it->second;
             cid_maps[u][pc.local_cid] = gcid;
             MergedPolyClass& mpc = merged_poly[usize(gcid - 1)];
             mpc.has_objects |= pc.has_objects;
@@ -2275,51 +2553,67 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 mpc.ddel_fn = fn_maps[u][usize(pc.ddel_func_idx)];
             if (!mpc.mdel_fn && pc.mdel_func_idx >= 0 && usize(pc.mdel_func_idx) < fn_maps[u].size())
                 mpc.mdel_fn = fn_maps[u][usize(pc.mdel_func_idx)];
-            for (const PolyBaseMeta& b : pc.bases) mpc.bases.try_emplace(tu_key(u, b.base_key), b);
-            for (const PolyVOverrideMeta& vo : pc.voverrides) {
+            for (const ParsedPolyBase& b : pc.bases) {
+                StringView bk = tu_key_view(u, b.base_key, tu_key_tmp);
+                if (!mpc.bases.contains(bk)) {
+                    StringView stable_bk = (bk.data() == b.base_key.data()) ? b.base_key : arena_copy_sv(bk);
+                    mpc.bases.emplace(stable_bk, MergedPolyBase{b.offset, b.cid_offset, b.is_public, b.is_ambiguous});
+                }
+            }
+            for (const ParsedPolyVOverride& vo : pc.voverrides) {
                 if (vo.target_func_idx >= fn_maps[u].size()) continue;
                 Function* tf = fn_maps[u][vo.target_func_idx];
                 if (!tf) continue;
-                mpc.voverrides.try_emplace(tu_key(u, vo.vdisp_key),
+                StringView vk = tu_key_view(u, vo.vdisp_key, tu_key_tmp);
+                if (!mpc.voverrides.contains(vk)) {
+                    StringView stable_vk = (vk.data() == vo.vdisp_key.data()) ? vo.vdisp_key : arena_copy_sv(vk);
+                    mpc.voverrides.emplace(stable_vk,
                                            VArm{tf, vo.this_delta, vo.covar_delta, vo.rebase, gcid, vo.covar_is_ptr});
+                }
             }
         }
     }
 
     // 2f. Assign global Exception Type IDs (`exc_type_id`) across all TUs.
     Vec<UnorderedMap<i32, i32>> exc_id_maps(n_units);
-    UnorderedMap<String, i32> exc_to_id;
+    UnorderedMap<StringView, i32> exc_to_id;
     struct MergedExcType {
         i32 gid = 0;
-        String type_key;
+        StringView type_key;
         u32 header_size = 16;
         bool is_ptr = false, is_void_ptr = false, ptr_const = false;
         Function* dtor = nullptr;
-        UnorderedMap<String, i64> catchable_bases;
+        UnorderedMap<StringView, i64> catchable_bases;
     };
     Vec<MergedExcType> merged_exc;
 
     for (usize u = 0; u < n_units; ++u) {
-        for (const ExcTypeMeta& et : units[u].exc_types) {
-            String etk = tu_key(u, et.type_key);
-            auto [it, fresh] = exc_to_id.try_emplace(etk, i32(merged_exc.size()) + 1);
-            if (fresh) {
+        for (const ParsedExcType& et : units[u].exc_types) {
+            StringView etk_v = tu_key_view(u, et.type_key, tu_key_tmp);
+            auto it = exc_to_id.find(etk_v);
+            i32 gid;
+            if (it == exc_to_id.end()) {
+                StringView stable_etk = (etk_v.data() == et.type_key.data()) ? et.type_key : arena_copy_sv(etk_v);
+                gid = i32(merged_exc.size()) + 1;
+                exc_to_id.emplace(stable_etk, gid);
                 MergedExcType met;
-                met.gid = it->second;
-                met.type_key = etk;
+                met.gid = gid;
+                met.type_key = stable_etk;
                 met.header_size = et.header_size;
                 met.is_ptr = et.is_ptr;
                 met.is_void_ptr = et.is_void_ptr;
                 met.ptr_const = et.ptr_const;
                 merged_exc.push_back(std::move(met));
+            } else {
+                gid = it->second;
             }
-            i32 gid = it->second;
             exc_id_maps[u][et.local_id] = gid;
             MergedExcType& met = merged_exc[usize(gid - 1)];
             met.header_size = max(met.header_size, et.header_size);
             if (!met.dtor && et.dtor_func_idx >= 0 && usize(et.dtor_func_idx) < fn_maps[u].size())
                 met.dtor = fn_maps[u][usize(et.dtor_func_idx)];
-            for (const ExcBaseMeta& eb : et.catchable_bases) met.catchable_bases.try_emplace(tu_key(u, eb.base_key), eb.code);
+            for (const ParsedExcBase& eb : et.catchable_bases)
+                met.catchable_bases.try_emplace(tu_key_intern(u, eb.base_key), eb.code);
         }
     }
 
@@ -2392,7 +2686,8 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             if (gids.empty()) continue;
             i32 first = gids[0];
             Global& obj = out.globals[usize(first)];
-            obj.name = "__start_" + sname;
+            String sname_str(sname);
+            obj.name = "__start_" + sname_str;
             if (obj.data.size() < obj.size) obj.data.resize(obj.size, 0);
             for (usize k = 1; k < gids.size(); ++k) {
                 Global& g = out.globals[usize(gids[k])];
@@ -2410,10 +2705,11 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 g.relocs.clear();
                 moved[usize(gids[k])] = {first, at};
             }
-            if (auto it = glob_sym.find("__start_" + sname); it != glob_sym.end() && it->second.out_idx != first)
-                moved[usize(it->second.out_idx)] = {first, 0};
-            if (auto it = glob_sym.find("__stop_" + sname); it != glob_sym.end())
-                moved[usize(it->second.out_idx)] = {first, i64(obj.size)};
+            String start_s = "__start_" + sname_str, stop_s = "__stop_" + sname_str;
+            if (auto* e = glob_sym.find(StringView(start_s)); e && e->val.out_idx != first)
+                moved[usize(e->val.out_idx)] = {first, 0};
+            if (auto* e = glob_sym.find(StringView(stop_s)); e)
+                moved[usize(e->val.out_idx)] = {first, i64(obj.size)};
         }
         for (Global& g : out.globals)
             for (Global::Reloc& r : g.relocs)
@@ -2426,19 +2722,27 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
     // Phase 3: Materialize ONLY the winning function bodies & remap indices IN PARALLEL!
     Atomic<bool> mat_fail{false};
     Vec<Vec<Pair<Inst*, i64>>> job_fp_consts(any_external_import ? body_jobs.size() : 0);
+    Vec<u8> job_has_ext(any_external_import ? body_jobs.size() : 0, 0);
+    Vec<MatEdges> job_edges(body_jobs.size());
     u64 mat_work = 0;
-    for (const BodyJob& jb : body_jobs) mat_work += units[jb.unit].funcs[jb.local].body_slice.size() * 8;
+    for (usize idx = 0; idx < body_jobs.size(); ++idx) {
+        body_jobs[idx].fn->inline_id = u32(idx);
+        mat_work += units[body_jobs[idx].unit].funcs[body_jobs[idx].local].body_slice.size() * 8;
+    }
     parallel_for(iota_order(body_jobs.size()), max<u64>(mat_work, work_ns * body_jobs.size()), [&](u32 idx) {
         const BodyJob& jb = body_jobs[idx];
         RemapCtx ctx{
             &fn_maps[jb.unit], &glob_maps[jb.unit], &str_maps[jb.unit],
             &fp_id_maps[jb.unit], &cid_maps[jb.unit], &exc_id_maps[jb.unit], &call_id_maps[jb.unit], &units[jb.unit],
-            any_external_import ? &job_fp_consts[idx] : nullptr
+            any_external_import ? &job_fp_consts[idx] : nullptr,
+            any_external_import ? &job_has_ext[idx] : nullptr,
+            &job_edges[idx]
         };
         if (!materialize_func_body(jb.fn, units[jb.unit].funcs[jb.local], jb.local, ctx))
             mat_fail.store(true, std::memory_order_relaxed);
     });
     if (mat_fail.load()) {
+        for (Function* f : all_out_funcs) f->inline_id = ~0u;
         if (opts.fallback_out) *opts.fallback_out = "failed to materialize FTLC-IR1 function body";
         return false;
     }
@@ -2447,10 +2751,10 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
     UnorderedMap<Function*, Function*> cb_getter_to_entry;
     if (any_external_import) {
         Function* bridge_enter_fn = nullptr;
-        if (auto it = fn_sym.find("__ftl_glibc_bridge_enter"); it != fn_sym.end() && it->second.has_body)
-            bridge_enter_fn = it->second.fn;
+        if (auto* e = fn_sym.find("__ftl_glibc_bridge_enter"); e && e->val.has_body)
+            bridge_enter_fn = e->val.fn;
         UnorderedMap<Function*, Function*> cb_target_to_getter;
-        UnorderedMap<String, Function*> cb_sig_to_conv;
+        UnorderedMap<StringView, Function*> cb_sig_to_conv;
         u32 cb_seq = 0;
 
         auto get_cb_getter = [&](Function* target) -> Function* {
@@ -2492,10 +2796,10 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             return cb_target_to_getter[target] = getter;
         };
 
-        auto get_cb_conv = [&](const String& sk) -> Function* {
+        auto get_cb_conv = [&](StringView sk) -> Function* {
             if (auto it = cb_sig_to_conv.find(sk); it != cb_sig_to_conv.end()) return it->second;
             Function* conv = arena().make<Function>();
-            conv->name = "__ftl_ext_cb_conv$" + sk;
+            conv->name = "__ftl_ext_cb_conv$" + String(sk);
             conv->ret_ty = Ty::I64;
             conv->params.push_back(Ty::I64);
             conv->attrs = FnAttr::NoInline;
@@ -2533,12 +2837,9 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         };
 
         for (usize idx = 0; idx < body_jobs.size(); ++idx) {
+            if (!job_has_ext[idx]) continue;
             Function* f = body_jobs[idx].fn;
-            bool has_ext = false;
-            for (const Block* b : f->blocks)
-                for (const Inst* i : b->insts)
-                    if (i->op == Op::Call && i->callee && i->callee->external_import) { has_ext = true; break; }
-            if (!has_ext) continue;
+            f->inline_id = ~0u;
 
             UnorderedMap<const Inst*, i64> local_fp;
             for (auto [inst, gid] : job_fp_consts[idx]) local_fp[inst] = gid;
@@ -2617,7 +2918,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 Vec<Pair<i64, Function*>> arms;
                 if (auto it = callable_inv_by_wk.find(dr.disp_key); it != callable_inv_by_wk.end())
                     arms.insert(arms.end(), it->second.begin(), it->second.end());
-                const String& psk = dr.aux_key.empty() ? dr.disp_key : dr.aux_key;
+                StringView psk = dr.aux_key.empty() ? dr.disp_key : dr.aux_key;
                 if (auto it = fp_by_sig.find(psk); it != fp_by_sig.end())
                     arms.insert(arms.end(), it->second.begin(), it->second.end());
                 std::ranges::sort(arms, {}, &Pair<i64, Function*>::first);
@@ -2645,8 +2946,8 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 break;
             }
             case DispKind::DynCast: {
-                const String& from_key = dr.disp_key;
-                const String& tgt_key = dr.aux_key;
+                StringView from_key = dr.disp_key;
+                StringView tgt_key = dr.aux_key;
                 Vec<DynCastArm> arms;
                 auto bit = poly_by_base.find(from_key);
                 if (bit != poly_by_base.end())
@@ -2700,7 +3001,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 break;
             }
             case DispKind::DynSize: {
-                const String& base_key = dr.disp_key;
+                StringView base_key = dr.disp_key;
                 u32 def_sz = dr.cid_offset;
                 Vec<Pair<i32, u32>> arms;
                 if (auto bit = poly_by_base.find(base_key); bit != poly_by_base.end())
@@ -2712,7 +3013,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 break;
             }
             case DispKind::DynDel: {
-                const String& base_key = dr.disp_key;
+                StringView base_key = dr.disp_key;
                 Vec<Pair<i32, Function*>> arms;
                 if (auto bit = poly_by_base.find(base_key); bit != poly_by_base.end())
                     for (u32 mi : bit->second) {
@@ -2723,7 +3024,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 break;
             }
             case DispKind::MemDel: {
-                const String& base_key = dr.disp_key;
+                StringView base_key = dr.disp_key;
                 Vec<Pair<i32, Function*>> arms;
                 if (auto bit = poly_by_base.find(base_key); bit != poly_by_base.end())
                     for (u32 mi : bit->second) {
@@ -2737,8 +3038,8 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 Vec<Pair<i32, i32>> arms;
                 for (const MergedPolyClass& mpc : merged_poly) {
                     if (mpc.type_info_sym.empty()) continue;
-                    if (auto it = glob_sym.find(mpc.type_info_sym); it != glob_sym.end())
-                        arms.push_back({mpc.cid, it->second.out_idx});
+                    if (auto* e = glob_sym.find(mpc.type_info_sym); e)
+                        arms.push_back({mpc.cid, e->val.out_idx});
                 }
                 synth_dyn_typeid(dr.fn, arms);
                 break;
@@ -2785,8 +3086,9 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
 
     // Master __ftl_tls_fini (wired into runtime __ftl_tls_fini if present).
     if (!all_tu_tls_finis.empty()) {
-        if (auto it = fn_sym.find("__ftl_tls_fini"); it != fn_sym.end()) {
-            synth_call_seq(it->second.fn, all_tu_tls_finis);
+        if (auto* e = fn_sym.find("__ftl_tls_fini"); e) {
+            synth_call_seq(e->val.fn, all_tu_tls_finis);
+            e->val.fn->inline_id = ~0u;
         }
     }
 
@@ -2802,15 +3104,21 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         Inst* call = main_fn->new_inst(Op::Call, Ty::None);
         call->callee = master_init;
         eb->insert_at(at, call);
+        main_fn->inline_id = ~0u;
     }
 
     // Phase 5: Reachability BFS from main + roots -> populate out.funcs & check undefineds.
     out.main = main_fn;
     out.init_fn = master_init;
-    UnorderedSet<const Function*> visited;
     Vec<Function*> queue;
+    queue.reserve(all_out_funcs.size() / 2 + 64);
+    out.funcs.reserve(all_out_funcs.size() / 2 + 64);
+    for (Function* f : all_out_funcs) f->reachable = false;
     auto enqueue = [&](Function* f) {
-        if (f && visited.insert(f).second) queue.push_back(f);
+        if (f && !f->reachable) {
+            f->reachable = true;
+            queue.push_back(f);
+        }
     };
     enqueue(main_fn);
     if (!main_fn && master_init) enqueue(master_init);
@@ -2819,7 +3127,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                               "__ftl_glibc_bridge_thread_main", "__ftl_thread_main",
                               "__ftl_sig_dispatch", "__ftl_host_sigmask", "__stack_chk_fail",
                               "__ftl_tls_fini", "_start"}) {
-        if (auto it = fn_sym.find(rname); it != fn_sym.end()) enqueue(it->second.fn);
+        if (auto* e = fn_sym.find(rname); e) enqueue(e->val.fn);
     }
     if (opts.export_extern_c) {
         for (Function* f : all_out_funcs)
@@ -2830,6 +3138,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             if (!f->undefined && !f->blocks.empty() && !f->is_runtime) enqueue(f);
     }
 
+    const bool has_cb_getters = !cb_getter_to_entry.empty();
     Vec<Pair<Function*, Function*>> undef_calls;
     Vec<Pair<i32, Function*>> undef_globals;
     Vec<u8> visited_glob(out.globals.size(), 0);
@@ -2842,11 +3151,42 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             glob_queue.push_back({gi, user});
         }
     };
+    auto visit_callee = [&](Function* f, Function* cal) {
+        if (!cal || cal->external_import) return;
+        if (has_cb_getters) {
+            if (auto cbit = cb_getter_to_entry.find(cal); cbit != cb_getter_to_entry.end()) {
+                if (!cal->reachable) {
+                    cal->reachable = true;
+                    out.callbacks.push_back({cal, cbit->second});
+                }
+                enqueue(cbit->second);
+                return;
+            }
+        }
+        if (cal->undefined && !cal->blocks.empty()) {
+            enqueue(cal);
+            return;
+        }
+        if (cal->undefined || cal->blocks.empty()) {
+            cal->undefined = true;
+            undef_calls.push_back({cal, f});
+        } else {
+            enqueue(cal);
+        }
+    };
     while (!queue.empty()) {
         Function* f = take_back(queue);
         if (f->blocks.empty()) continue;
         out.funcs.push_back(f);
         for (Function* t : f->fnptr_table) enqueue(t);
+        if (f->inline_id < job_edges.size()) {
+            const MatEdges& me = job_edges[f->inline_id];
+            for (u32 k = 0; k < me.n_globs; ++k) mark_glob_ref(me.globs[k], f);
+            for (u32 k = 0; k < me.n_strs; ++k)
+                if (usize(me.strs[k]) < out.string_used.size()) out.string_used[usize(me.strs[k])] = true;
+            for (u32 k = 0; k < me.n_callees; ++k) visit_callee(f, me.callees[k]);
+            continue;
+        }
         for (const Block* b : f->blocks) {
             for (const Inst* i : b->insts) {
                 if (i->op == Op::GlobalAddr && i->imm >= 0 && usize(i->imm) < out.globals.size()) {
@@ -2858,27 +3198,11 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                     i64 raw = asm_imm_arg(i->imm) & ~asm_blob_dual;
                     if (raw >= 0 && usize(raw) < out.string_used.size()) out.string_used[usize(raw)] = true;
                 }
-                if (i->op == Op::Call && i->callee) {
-                    if (i->callee->external_import) continue;
-                    if (auto cbit = cb_getter_to_entry.find(i->callee); cbit != cb_getter_to_entry.end()) {
-                        if (visited.insert(i->callee).second) out.callbacks.push_back({i->callee, cbit->second});
-                        enqueue(cbit->second);
-                        continue;
-                    }
-                    if (i->callee->undefined && !i->callee->blocks.empty()) {
-                        enqueue(i->callee);
-                        continue;
-                    }
-                    if (i->callee->undefined || i->callee->blocks.empty()) {
-                        i->callee->undefined = true;
-                        undef_calls.push_back({i->callee, f});
-                    } else {
-                        enqueue(i->callee);
-                    }
-                }
+                if (i->op == Op::Call && i->callee) visit_callee(f, i->callee);
             }
         }
     }
+    for (Function* f : all_out_funcs) f->reachable = false, f->inline_id = ~0u;
     while (!glob_queue.empty()) {
         auto [gi, user] = take_back(glob_queue);
         for (const Global::Reloc& r : out.globals[usize(gi)].relocs)
@@ -2903,6 +3227,17 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         }
     }
     if (diag_errors()) diag_finish();
+    // Parallel teardown of per-unit parsed tables.
+    parallel_for(iota_order(n_units), max<u64>(n_units * 4096, work_ns * n_units), [&](u32 u) {
+        units[u] = ParsedUnit{};
+        str_maps[u] = {};
+        glob_maps[u] = {};
+        fn_maps[u] = {};
+        fp_id_maps[u] = {};
+        call_id_maps[u] = {};
+        cid_maps[u] = {};
+        exc_id_maps[u] = {};
+    });
 
     return true;
 }
