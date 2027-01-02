@@ -529,6 +529,7 @@ bool builtin_header(StringView name, bool cxx, bool angled) {
     if (known_system_header(name) || provided_linux_header(name)) return true;
     if (!cxx) return false;
     static constexpr StringView names[] = {"bits/stdc++.h", "cxxabi.h", "ftl/debug.h", "ftl/sha256.h",
+                                        "backward/strstream",
                                         "experimental/iterator", "experimental/propagate_const",
                                         "experimental/type_traits", "experimental/utility"};
     return any_of(names, [&](StringView h) { return name == h; });
@@ -995,7 +996,7 @@ const HeaderInt* find_header_int(StringView name) {
         {"POSIX_FADV_SEQUENTIAL", 2}, {"POSIX_FADV_WILLNEED", 3}, {"POSIX_FADV_DONTNEED", 4},
         {"POSIX_FADV_NOREUSE", 5}, {"POSIX_MADV_NORMAL", 0}, {"POSIX_MADV_RANDOM", 1}, {"POSIX_MADV_SEQUENTIAL", 2},
         {"POSIX_MADV_WILLNEED", 3}, {"POSIX_MADV_DONTNEED", 4}, {"FALLOC_FL_KEEP_SIZE", 1},
-        {"FALLOC_FL_PUNCH_HOLE", 2}, {"FS_IOC_GETVERSION", 0x80087601, 'u'}, {"ESTALE", 116},
+        {"FALLOC_FL_PUNCH_HOLE", 2}, {"FS_IOC_GETVERSION", 0x80087601, 'u'}, {"ESTALE", 116}, {"EUSERS", 87},
         {"LITTLE_ENDIAN", 1234}, {"BIG_ENDIAN", 4321}, {"PDP_ENDIAN", 3412}, {"BYTE_ORDER", 1234},
         {"GRND_NONBLOCK", 1}, {"GRND_RANDOM", 2}, {"EDOM", 33}, {"ERANGE", 34}, {"ENAMETOOLONG", 36}, {"ENOSYS", 38},
         {"ENOTEMPTY", 39}, {"EOVERFLOW", 75}, {"EILSEQ", 84}, {"ENOTSUP", 95}, {"ETIMEDOUT", 110}, {"ENXIO", 6},
@@ -1084,7 +1085,7 @@ const HeaderInt* find_header_int(StringView name) {
         {"MAP_NORESERVE", 0x4000}, {"MAP_HUGETLB", 0x40000}, {"MAP_LOCKED", 0x2000}, {"MAP_GROWSDOWN", 0x100}, {"MAP_POPULATE", 0x8000}, {"MAP_STACK", 0x20000}, {"MAP_FIXED_NOREPLACE", 0x100000},
         {"MADV_NORMAL", 0}, {"MADV_RANDOM", 1}, {"MADV_SEQUENTIAL", 2}, {"MADV_WILLNEED", 3}, {"MADV_DONTNEED", 4},
         {"MS_ASYNC", 1}, {"MS_INVALIDATE", 2}, {"MS_SYNC", 4}, {"MADV_FREE", 8}, {"MADV_HUGEPAGE", 14},
-        {"MADV_NOHUGEPAGE", 15}, {"FD_SETSIZE", 1024}, {"CPU_SETSIZE", 1024}, {"FUTEX_WAIT", 0}, {"FUTEX_WAKE", 1},
+        {"MADV_NOHUGEPAGE", 15}, {"MADV_DONTDUMP", 16}, {"MADV_DODUMP", 17}, {"FD_SETSIZE", 1024}, {"CPU_SETSIZE", 1024}, {"FUTEX_WAIT", 0}, {"FUTEX_WAKE", 1},
         {"MADV_DONTFORK", 10}, {"MADV_DOFORK", 11}, {"PROT_GROWSDOWN", 0x01000000}, {"PROT_GROWSUP", 0x02000000},
         {"FUTEX_PRIVATE_FLAG", 128}, {"FUTEX_WAIT_PRIVATE", 128}, {"FUTEX_WAKE_PRIVATE", 129},
         {"FUTEX_WAIT_BITSET", 9}, {"FUTEX_WAKE_BITSET", 10}, {"FUTEX_WAIT_BITSET_PRIVATE", 137},
@@ -1323,7 +1324,11 @@ const HeaderInt* find_header_int(StringView name) {
         {"MON_9", 0x20022}, {"MON_10", 0x20023}, {"MON_11", 0x20024}, {"MON_12", 0x20025}, {"AM_STR", 0x20026},
         {"PM_STR", 0x20027}, {"D_T_FMT", 0x20028}, {"D_FMT", 0x20029}, {"T_FMT", 0x2002A}, {"T_FMT_AMPM", 0x2002B},
         {"SIGEV_SIGNAL", 0}, {"SIGEV_NONE", 1}, {"SIGEV_THREAD", 2}, {"SIGEV_THREAD_ID", 4}, {"SIGRTMIN", 34},
-        {"SIGRTMAX", 64}, {"CLOCK_TAI", 11}, {"MQ_PRIO_MAX", 32768}, {"SEM_VALUE_MAX", 0x7fffffff},
+        {"__SIGRTMIN", 32}, {"TRAP_BRKPT", 1}, {"TRAP_TRACE", 2}, {"POLL_IN", 1}, {"POLL_OUT", 2},
+        {"POLL_MSG", 3}, {"POLL_ERR", 4}, {"POLL_PRI", 5}, {"POLL_HUP", 6},
+        {"FIONCLEX", 0x5450}, {"FIOCLEX", 0x5451},
+        {"SIGRTMAX", 64}, {"__SIGRTMAX", 64}, {"SIGPOLL", 29}, {"LINE_MAX", 2048}, {"HOST_NAME_MAX", 64},
+        {"PTHREAD_DESTRUCTOR_ITERATIONS", 4}, {"CLOCK_TAI", 11}, {"MQ_PRIO_MAX", 32768}, {"SEM_VALUE_MAX", 0x7fffffff},
         {"POSIX_SPAWN_SETSCHEDPARAM", 16}, {"POSIX_SPAWN_SETSCHEDULER", 32},
         {"IPC_PRIVATE", 0}, {"IPC_CREAT", 01000}, {"IPC_EXCL", 02000}, {"IPC_NOWAIT", 04000}, {"IPC_RMID", 0},
         {"IPC_SET", 1}, {"IPC_STAT", 2}, {"IPC_INFO", 3}, {"_PC_LINK_MAX", 0}, {"_PC_MAX_CANON", 1},
@@ -1332,7 +1337,7 @@ const HeaderInt* find_header_int(StringView name) {
         {"_CS_PATH", 0}, {"_CS_GNU_LIBC_VERSION", 2}, {"_CS_GNU_LIBPTHREAD_VERSION", 3}, {"F_ULOCK", 0}, {"F_LOCK", 1},
         {"F_TLOCK", 2}, {"F_TEST", 3}, {"MSG_NOERROR", 010000}, {"MSG_EXCEPT", 020000}, {"GETPID", 11}, {"GETVAL", 12},
         {"GETALL", 13}, {"GETNCNT", 14}, {"GETZCNT", 15}, {"SETVAL", 16}, {"SETALL", 17}, {"SEM_UNDO", 0x1000},
-        {"SHM_RDONLY", 010000}, {"SHM_RND", 020000}, {"SHM_LOCK", 11}, {"SHM_UNLOCK", 12},
+        {"SHM_RDONLY", 010000}, {"SHM_RND", 020000}, {"SHM_HUGETLB", 04000}, {"SHM_LOCK", 11}, {"SHM_UNLOCK", 12},
         {"EDQUOT", 122}, {"POLLRDHUP", 0x2000}, {"PR_SET_CHILD_SUBREAPER", 36}, {"PR_GET_CHILD_SUBREAPER", 37},
         {"PR_SET_PTRACER", 0x59616d61}, {"PR_SET_PTRACER_ANY", -1, 'L'}, {"_SC_GETGR_R_SIZE_MAX", 69},
         {"_SC_GETPW_R_SIZE_MAX", 70}, {"_SC_SYMLOOP_MAX", 173}, {"_SC_THREAD_STACK_MIN", 75}, {"RE_DUP_MAX", 0x7fff}, {"WSTOPPED", 2},
@@ -1485,7 +1490,15 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm, bool u
         fn("howmany(x, y) (((x) + ((y) - 1)) / (y))\nroundup(x, y) ((((x) + ((y) - 1)) / (y)) * (y))\n");
     if (included("sys/wait.h") || included("wait.h"))
         text("__WCLONE 0x80000000\n__WALL 0x40000000\n");
-    if (included("link.h")) fn("ElfW(t) Elf64_##t\n");
+    if (included("link.h") || included("elf.h")) {
+        intm("__ELF_NATIVE_CLASS", 64);
+        if (included("link.h")) fn("ElfW(t) Elf64_##t\n");
+    }
+    if (included("sys/un.h"))
+        fn("SUN_LEN(ptr) ((size_t)(((struct sockaddr_un *)0)->sun_path) + strlen((ptr)->sun_path))\n");
+    if (included("wordexp.h"))
+        text("WRDE_DOOFFS 1\nWRDE_APPEND 2\nWRDE_NOCMD 4\nWRDE_REUSE 8\nWRDE_SHOWERR 16\nWRDE_UNDEF 32\n"
+             "WRDE_NOSPACE 1\nWRDE_BADCHAR 2\nWRDE_BADVAL 3\nWRDE_CMDSUB 4\nWRDE_SYNTAX 5\n");
 #if defined(FTL_OS_LINUX)
     if (included("netinet/ip.h") || included("netinet/ip_icmp.h"))
         fn("IPTOS_ECN(x) ((x) & IPTOS_ECN_MASK)\nIPTOS_DSCP(x) ((x) & IPTOS_DSCP_MASK)\n"
@@ -1918,6 +1931,7 @@ String spell_text(const LexResult& lx, const Token& t) {
             return r + "\"";
         }
         case Tok::PluginLit: return lx.lits[t.str].spelling;
+        case Tok::PragmaOmp: return "__ftl_omp";
         case Tok::Hash:
             return t.suffix == SufHashHash ? "##" : t.suffix == SufDigraph ? "%:" : t.suffix ? "%:%:" : "#";
         default:
@@ -2108,7 +2122,7 @@ struct Preprocessor {
             auto t = std::static_pointer_cast<MacroTable>(std::move(l.predefined_macros));
             l.predefined_macros = nullptr;
             if (t->predefined == 1 + (lex_options.cxx ? 1 : 0) + (lex_options.strict_std ? 2 : 0)
-                && !lex_options.cxx26 && !lex_options.contracts) {
+                && !lex_options.cxx26 && !lex_options.contracts && !lex_options.openmp) {
                 usize n = l.strings.size();
                 l.strings.reserve(n + (t->str_to - t->str_from));
                 for (u32 k = t->str_from; k < t->str_to; ++k) l.strings.push_back(l.strings[k]);
@@ -2372,6 +2386,15 @@ struct Preprocessor {
         int_macro("__STDC_EMBED_EMPTY__", 2);
         int_macro("__FTLC__", 1);
         int_macro("__FTLC_LOAD__", 1);
+        if (lex_options.openmp) int_macro("_OPENMP", 201511);
+        if constexpr (target_os_linux) {
+            if (lex_options.cxx) {
+                int_macro("_GNU_SOURCE", 1);
+                int_macro("__GLIBC__", 2);
+                int_macro("__GLIBC_MINOR__", 31);
+                fn_macros("__GLIBC_PREREQ(maj, min) (((__GLIBC__ << 16) + __GLIBC_MINOR__) >= (((maj) << 16) + (min)))\n");
+            }
+        }
         int_macro(arch_int_macro, 1);
         int_macro(os_int_macro, 1);
         int_macro("FLT_EVAL_METHOD", 0);
@@ -3739,8 +3762,28 @@ struct Preprocessor {
                 t.kind = Tok::RParen;
                 dst->push_back(t);
             };
-            static const u32 sym_gcc = static_name("GCC"), sym_unroll = static_name("unroll");
-            if (!at_line_end() && in[i].kind == Tok::Ident && interner().name(in[i].sym) == "pack") {
+            static const u32 sym_gcc = static_name("GCC"), sym_unroll = static_name("unroll"),
+                             sym_omp = static_name("omp");
+            if (lex_options.openmp && !at_line_end() && in[i].kind == Tok::Ident && in[i].sym == sym_omp) {
+                Token p = in[i++];
+                p.line_start = false;
+                p.kind = Tok::PragmaOmp;
+                p.sym = 0;
+                dst->push_back(p);
+                Token lp = p;
+                lp.kind = Tok::LParen;
+                dst->push_back(lp);
+                Vec<Token> raw;
+                while (!at_line_end()) raw.push_back(in[i++]);
+                Vec<Token> ex = expand_tokens(raw);
+                for (Token& t : ex) {
+                    t.line_start = false;
+                    dst->push_back(t);
+                }
+                Token rp = p;
+                rp.kind = Tok::RParen;
+                dst->push_back(rp);
+            } else if (!at_line_end() && in[i].kind == Tok::Ident && interner().name(in[i].sym) == "pack") {
                 String text;
                 for (; !at_line_end(); ++i) text += spell(in[i]);
                 pragma_operator(in[i - 1], std::move(text));

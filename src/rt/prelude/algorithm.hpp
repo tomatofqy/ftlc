@@ -370,7 +370,7 @@ template <class A, class B> bool equal(A f1, A l1, B f2) {
     if (!(*f1 == *f2)) return false;
   return true;
 }
-//@section algorithm numeric iterator functional flat_map flat_set ranges
+//@section algorithm numeric iterator functional flat_map flat_set vector ranges
 template <class It, class T> It find(It first, It last, const T& v) {
   if constexpr (__ftl_seg_v<It>) return __ftl_seg_find(first, last, v);
   if constexpr (__ftl_scalar_ptr_v<It> && is_integral_v<T> && sizeof(*first) == 4
@@ -510,6 +510,7 @@ template <class It, class O, class F> O transform(It first, It last, O out, F f)
   for (; first != last; ++first, (void)++out) *out = f(*first);
   return out;
 }
+//@section algorithm numeric iterator functional utility charconv system_error filesystem fstream thread flat_map flat_set vector
 struct __ranges_less;
 struct __ranges_greater;
 template <class E, class C> inline constexpr bool __ftl_cheap_cmp = (is_arithmetic_v<E> || is_pointer_v<E>)
@@ -532,7 +533,7 @@ template <bool U, class It, class T, class C> It __ftl_bound_flat(It first, It l
   }
   return first + (long)(U ? !c(v, *first) : c(*first, v));
 }
-//@section algorithm numeric iterator functional utility charconv system_error filesystem fstream thread flat_map flat_set
+//@section algorithm numeric iterator functional utility charconv system_error filesystem fstream thread flat_map flat_set vector
 template <class It> concept __ftl_rand_it = requires(It a, It b) { a - b; a[0]; };
 template <class It, class P> It __ftl_bound_search(It first, It last, P&& below) {
   long n = 0;
@@ -548,7 +549,7 @@ template <class It, class P> It __ftl_bound_search(It first, It last, P&& below)
   }
   return first;
 }
-//@section algorithm numeric iterator functional flat_map flat_set
+//@section algorithm numeric iterator functional flat_map flat_set vector
 template <class It, class T> It lower_bound(It first, It last, const T& v) {
   if constexpr (__ftl_rand_it<It> && is_arithmetic_v<remove_cvref_t<decltype(*first)>> && is_arithmetic_v<T>) {
     less<> c;
@@ -567,11 +568,11 @@ template <class It, class T> bool binary_search(It first, It last, const T& v) {
 }
 template <class It, class T, class C> It lower_bound(It first, It last, const T& v, C cmp) {
   if constexpr (__ftl_rand_it<It> && __ftl_cheap_cmp<remove_cvref_t<decltype(*first)>, C>) return __ftl_bound_flat<false>(first, last, v, cmp);
-  else return __ftl_bound_search(first, last, [&](const auto& x) { return cmp(x, v); });
+  else return __ftl_bound_search(first, last, [&](auto&& x) { return cmp(x, v); });
 }
 template <class It, class T, class C> It upper_bound(It first, It last, const T& v, C cmp) {
   if constexpr (__ftl_rand_it<It> && __ftl_cheap_cmp<remove_cvref_t<decltype(*first)>, C>) return __ftl_bound_flat<true>(first, last, v, cmp);
-  else return __ftl_bound_search(first, last, [&](const auto& x) { return !cmp(v, x); });
+  else return __ftl_bound_search(first, last, [&](auto&& x) { return !cmp(v, x); });
 }
 template <class It, class T, class C> bool binary_search(It first, It last, const T& v, C cmp) {
   It p = std::lower_bound(first, last, v, cmp);
@@ -878,7 +879,7 @@ template <class It, class C = __ftl_lt> void sort_heap(It first, It last, C c = 
 template <class It, class C = __ftl_lt> bool is_heap(It first, It last, C c = C()) {
   return __ftl_heap_extent(first, last - first, c) == last - first;
 }
-//@section algorithm numeric iterator functional flat_map flat_set
+//@section algorithm numeric iterator functional flat_map flat_set vector
 template <class It, class T> pair<It, It> equal_range(It first, It last, const T& v) {
   first = std::lower_bound(first, last, v);
   return pair<It, It>(first, std::upper_bound(first, last, v));

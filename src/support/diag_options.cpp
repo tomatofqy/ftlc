@@ -110,7 +110,7 @@ constexpr Pair<StringView, StringView> warn_aliases[] = {
     {"return-stack-address", "return-local-addr"}, {"sizeof-array-argument", "sizeof-pointer"},
     {"sizeof-pointer-div", "sizeof-pointer"}, {"range-loop-construct", "range-loop-copy"},
     {"suggest-override", "missing-override"}, {"inconsistent-missing-override", "missing-override"},
-    {"fnptr-cast", "function-pointer-cast"}};
+    {"fnptr-cast", "function-pointer-cast"}, {"c++11-narrowing", "narrowing"}};
 constexpr usize former_names = 1;
 constexpr Pair<StringView, StringView> pragma_aliases[] = {
     {"unused-but-set-variable", "unused-variable"}, {"unused-but-set-parameter", "unused-parameter"},

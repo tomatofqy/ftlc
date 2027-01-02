@@ -207,6 +207,7 @@ struct LinkIrOptions {
     bool export_extern_c = false;
     bool allow_unresolved_extern_c = false;
     bool bridge_override = false;
+    bool allow_multiple_definition = false;
     const Vec<String>* unit_names = nullptr;
     const UnorderedMap<String, Pair<bool, u64>>* native_syms = nullptr; // name -> (is_func, size)
     String* fallback_out = nullptr;
@@ -216,7 +217,10 @@ struct LinkIrOptions {
 // Serialize a single lowered TU (mod + meta) into an FTLC-IR1 binary payload.
 // All functions referenced by instructions or metadata must be in `all_funcs`
 // (indexed 0..all_funcs.size()-1, aligned with meta.funcs).
-String serialize_ir_unit(const Module& mod, const Vec<Function*>& all_funcs, const UnitMeta& meta);
+// When defs_out and undefs_out are non-null (and meta.fallback_reason is empty),
+// populates exact linker defs/undefs matching link_ir_units() symbol keys.
+String serialize_ir_unit(const Module& mod, const Vec<Function*>& all_funcs, const UnitMeta& meta,
+                         String* defs_out = nullptr, String* undefs_out = nullptr);
 
 // Quickly inspect whether an FTLC-IR1 payload is valid and has no fallback_reason.
 bool ir_unit_usable(StringView blob, String* why = nullptr);

@@ -295,22 +295,22 @@ void __ftl_par_run(void (*fn)(void*, long), void* ctx, long n) {
   __ftl_mutex_unlock(&__ftl_par_lock);
 }
 typedef unsigned long pthread_t;
-typedef union {
+typedef union __ftl_pthread_mutex_t {
   struct { int __lock; int __kind; long __owner; int __count; int __pad; long __r[2]; };
   struct { int __lock; int __kind; long __owner; int __count; int __pad; long __r[2]; } __data;
 } pthread_mutex_t;
-typedef struct { long __c[3]; long __clock; long __r[2]; } pthread_cond_t;
-typedef struct { int __detach; int __inherit; long __stack; long __r[5]; } pthread_attr_t;
+typedef struct __ftl_pthread_cond_t { long __c[3]; long __clock; long __r[2]; } pthread_cond_t;
+typedef struct __ftl_pthread_attr_t { int __detach; int __inherit; long __stack; long __r[5]; } pthread_attr_t;
 typedef int pthread_mutexattr_t;
 typedef int pthread_condattr_t;
 typedef int pthread_once_t;
 typedef unsigned int pthread_key_t;
-typedef union {
+typedef union __ftl_pthread_rwlock_t {
   struct { pthread_mutex_t __m; pthread_cond_t __c; int __readers; int __writer; int __wwait; int __prefer_writer; };
   struct { pthread_mutex_t __m; pthread_cond_t __c; int __readers; int __writers; int __wwait; int __flags; } __data;
 } pthread_rwlock_t;
 typedef int pthread_rwlockattr_t;
-typedef struct { pthread_mutex_t __m; pthread_cond_t __c; unsigned __count; unsigned __left; unsigned __phase; int __inside; } pthread_barrier_t;
+typedef struct __ftl_pthread_barrier_t { pthread_mutex_t __m; pthread_cond_t __c; unsigned __count; unsigned __left; unsigned __phase; int __inside; } pthread_barrier_t;
 typedef int pthread_barrierattr_t;
 typedef int pthread_spinlock_t;
 void (*__ftl_key_dtors[1024])(void*);
@@ -690,7 +690,12 @@ void __ftl_cleanup_unwind(void) {
 }
 int pthread_yield(void) { return sched_yield(); }
 int __ftl_thread_tid(pthread_t t) {
-  if (__builtin_ftl_glibc_bridge() && t != (pthread_t)&__ftl_main_thread) return __builtin_ftl_glibc_bridge_tid((struct __ftl_thread*)t);
+  if (t == (pthread_t)__ftl_self_tp() || t == pthread_self())
+    return (int)__builtin_syscall(__FTL_NR_gettid);
+  if (__builtin_ftl_glibc_bridge() && t != (pthread_t)&__ftl_main_thread) {
+    if ((((unsigned long)t) & 4095UL) == 4032UL) t += 64;
+    return __builtin_ftl_glibc_bridge_tid((struct __ftl_thread*)t);
+  }
   if (t != (pthread_t)&__ftl_main_thread) return ((struct __ftl_thread*)t)->tid;
   return __FTL_LOAD4(&__ftl_main_thread.tid) ? (int)__builtin_syscall(__FTL_NR_getpid) : 0;
 }

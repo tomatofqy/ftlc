@@ -32,7 +32,7 @@ template <class N> struct __ftl_nguard {
   }
 };
 template <class N, class C> struct __ftl_ncmp {
-  C c;
+  mutable C c;
   bool operator()(N* a, N* b) const { return c(a->v, b->v); }
 };
 //@section deque queue stack
@@ -1049,7 +1049,10 @@ class list : public __ftl_seq_ops<list<T, A>> {
     o.n = 0;
   }
   list(list&& o, const type_identity_t<A>& a) : list(a) {
-    if (__a == o.__a) {
+    if constexpr (__NT::is_always_equal::value) {
+      std::swap(s, o.s);
+      std::swap(n, o.n);
+    } else if (__a == o.__a) {
       std::swap(s, o.s);
       std::swap(n, o.n);
     } else {
@@ -1059,11 +1062,15 @@ class list : public __ftl_seq_ops<list<T, A>> {
   A get_allocator() const noexcept { return A(__a); }
   list& operator=(list&& o) noexcept(__ftl_move_assign_nx<A>) {
     if (this == &o) return *this;
-    if (__NT::propagate_on_container_move_assignment::value || __a == o.__a) {
+    if constexpr (__NT::propagate_on_container_move_assignment::value || __NT::is_always_equal::value) {
       clear();
       std::swap(s, o.s);
       std::swap(n, o.n);
       if constexpr (__NT::propagate_on_container_move_assignment::value) __a = static_cast<__NA&&>(o.__a);
+    } else if (__a == o.__a) {
+      clear();
+      std::swap(s, o.s);
+      std::swap(n, o.n);
     } else {
       assign(make_move_iterator(o.begin()), make_move_iterator(o.end()));
     }

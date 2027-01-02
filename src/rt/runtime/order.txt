@@ -14,6 +14,7 @@ cstring.c
 charconv.c
 regex.c
 threads.c
+omp.c
 time.c
 math.c
 math_exp_log.c

@@ -912,6 +912,8 @@ struct Module {
     UnorderedMap<u64, Vec<i32>> const_pool_index;
     Vec<DebugType> debug_types;
     Vec<Pair<i32, i32>> debug_globals;
+    Vec<String> debug_files;
+    Vec<Pair<u32, u32>> debug_locs;
 };
 
 i32 pool_constant(Module& m, const u8* bytes, u32 size);

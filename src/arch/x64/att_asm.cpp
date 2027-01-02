@@ -1519,7 +1519,7 @@ struct Assembler {
                 while (out.size() % to) byte(u8(fill));
             return;
         }
-        if (!ext && name == ".pushsection" && args.contains(".note.")) {
+        if (!ext && name == ".pushsection" && (args.contains(".note.") || args.contains(".stapsdt."))) {
             ++note_depth;
             return;
         }
@@ -1892,13 +1892,28 @@ struct GasExpander {
             body.emplace_back(s);
             return;
         }
-        if (d == ".if" || d == ".ifne" || d == ".ifeq" || d == ".ifdef" || d == ".ifndef" || d == ".ifb" || d == ".ifnb") {
+        if (d == ".altmacro" || d == ".noaltmacro") return;
+        if (d == ".if" || d == ".ifne" || d == ".ifeq" || d == ".iflt" || d == ".ifle" || d == ".ifgt" || d == ".ifge"
+            || d == ".ifdef" || d == ".ifndef" || d == ".ifb" || d == ".ifnb" || d == ".ifc" || d == ".ifnc"
+            || d == ".ifeqs" || d == ".ifnes") {
             i64 v = 0;
-            bool def = values.contains(String(arg)) || macros.contains(String(arg)) || labels.contains(String(arg));
-            if (d == ".ifdef" || d == ".ifndef") v = def == (d == ".ifdef");
-            else if (d == ".ifb" || d == ".ifnb") v = arg.empty() == (d == ".ifb");
-            else if (taking() && !value_of(arg, v)) fail("cannot evaluate '" + String(arg) + "' in '" + d + "'");
-            conds.push_back(!taking() ? 2 : (d == ".ifeq" ? v == 0 : v != 0) ? 1 : 0);
+            bool take = false;
+            if (d == ".ifdef" || d == ".ifndef") {
+                bool def = values.contains(String(arg)) || macros.contains(String(arg)) || labels.contains(String(arg));
+                take = def == (d == ".ifdef");
+            } else if (d == ".ifb" || d == ".ifnb") {
+                take = arg.empty() == (d == ".ifb");
+            } else if (d == ".ifc" || d == ".ifnc" || d == ".ifeqs" || d == ".ifnes") {
+                usize c = arg.find(',');
+                StringView a = c == StringView::npos ? arg : asm_trim(arg.substr(0, c));
+                StringView b = c == StringView::npos ? StringView() : asm_trim(arg.substr(c + 1));
+                take = (a == b) == (d == ".ifc" || d == ".ifeqs");
+            } else if (taking()) {
+                if (!value_of(arg, v)) fail("cannot evaluate '" + String(arg) + "' in '" + d + "'");
+                take = d == ".ifeq" ? v == 0 : d == ".iflt" ? v < 0 : d == ".ifle" ? v <= 0
+                     : d == ".ifgt" ? v > 0 : d == ".ifge" ? v >= 0 : v != 0;
+            }
+            conds.push_back(!taking() ? 2 : take ? 1 : 0);
             return;
         }
         if (d == ".else" || d == ".elseif" || d == ".endif") {
@@ -1964,6 +1979,11 @@ struct GasExpander {
         if (auto m = macros.find(d); m != macros.end()) {
             if (++expansions > 100000) return fail("macro '" + d + "' expands without end");
             Vec<String> a = args_of(arg);
+            for (String& x : a)
+                if (x.starts_with("%%")) {
+                    i64 ev = 0;
+                    if (value_of(StringView(x).substr(2), ev)) x = std::to_string(ev);
+                }
             const Macro mac = m->second;
             UnorderedMap<String, String> args{{"@", std::to_string(counter++)}, {"()", ""}};
             for (usize k = 0; k < mac.params.size(); ++k)

@@ -23,7 +23,7 @@ static const char* token_names[] = {
 #define X(name, text) text,
     FTL_KEYWORDS(X)
 #undef X
-    "#embed data", "literal",
+    "#embed data", "literal", "#pragma omp",
 };
 
 static_assert(sizeof token_names / sizeof *token_names == usize(Tok::Count));
@@ -86,6 +86,7 @@ static const Pair<const char*, long> cxx_feature_macros[] = {
     {"__cpp_lib_start_lifetime_as", 202207}, {"__cpp_lib_unwrap_ref", 201811},
     {"__cpp_char8_t", 202207}, {"__cpp_lib_char8_t", 201907}, {"__GCC_ATOMIC_CHAR8_T_LOCK_FREE", 2},
     {"__cpp_nontype_template_args", 201911}, {"__cpp_nontype_template_parameter_auto", 201606},
+    {"__cpp_template_auto", 201606},
     {"__cpp_aggregate_paren_init", 201902}, {"__cpp_impl_destroying_delete", 201806}, {"__cpp_auto_cast", 202110},
     {"__cpp_implicit_move", 202207}, {"__cpp_aligned_new", 201606},
     {"__cpp_sized_deallocation", 201309},

@@ -414,7 +414,8 @@ class Lowerer {
                 && gl.name.find_first_of(":<>() ") == String::npos
                 && gl.name != "environ" && gl.name != "stdin" && gl.name != "stdout" && gl.name != "stderr"
                 && gl.name != "errno" && gl.name != "optarg" && gl.name != "optind" && gl.name != "opterr"
-                && gl.name != "optopt" && gl.name != "tzname" && gl.name != "timezone" && gl.name != "daylight")
+                && gl.name != "optopt" && gl.name != "tzname" && gl.name != "timezone" && gl.name != "daylight"
+                && gl.name != "program_invocation_name" && gl.name != "program_invocation_short_name")
                 gl.external_export = true;
             mod.lazy_guards |= g->lazy_guard;
             for (auto& r : g->crelocs()) {
@@ -1445,6 +1446,7 @@ class Lowerer {
             if (a->in_return_slot) slots_[v->id] = args.at(0);
         }
         Block* entry = cur_;
+        u32 entry_allocas_0 = alloca_count_;
         usize zero_at = entry->insts.size();
         decl_lowered_.assign(slots_.size(), 0);
         pun_ptr_.clear();
@@ -1485,6 +1487,12 @@ class Lowerer {
                     c->ops.push_back(alloca_mark);
                     b->insert_before_terminator(c);
                 }
+        for (UnwindItem& ui : unwind_items_) {
+            if (!ui.disp_blk) continue;
+            set_block(ui.disp_blk);
+            Inst* v = load(Types::int_type, ui.cont_slot);
+            switch_term(v, ui.cases, ui.dflt_blk);
+        }
         pin_locals_after_setjmp();
         if (dbg_) [[unlikely]]
             dbg_line_ = 0, mark_line(f->decl_line);
@@ -1499,10 +1507,13 @@ class Lowerer {
         zero_points(zeroed, entry, fill_block);
         cur_ = entry;
         usize before = entry->insts.size();
+        for (const UnwindItem& ui : unwind_items_)
+            if (ui.cont_slot) store(Types::int_type, ui.cont_slot, iconst(0, Ty::I32));
         for (usize k = 0; k < zeroed.size(); ++k)
             if (fill_block[k] == entry) zero_owning(slots_[zeroed[k]->id], zeroed[k]->ty);
+        usize rot_at = min(zero_at + usize(alloca_count_ - entry_allocas_0), before);
         entry->edit_insts([&](Vec<Inst*>& v) {
-            std::rotate(v.begin() + zero_at, v.begin() + before, v.end());
+            std::rotate(v.begin() + rot_at, v.begin() + before, v.end());
         });
         Vec<Pair<i32, u32>> elsewhere;
         for (usize k = 0; k < zeroed.size(); ++k)
@@ -2122,6 +2133,24 @@ class Lowerer {
 
     Vec<Block*> landings_;
     Block* fn_landing_ = nullptr;
+    struct UnwindItem {
+        u64 hash = 0;
+        const Expr* expr = nullptr;
+        Block* entry_blk = nullptr;
+        Block* exit_blk = nullptr;
+        Block* next_blk = nullptr;
+        Block* disp_blk = nullptr;
+        Inst* cont_slot = nullptr;
+        Block* dflt_blk = nullptr;
+        Vec<SwitchCase> cases;
+        UnorderedMap<Block*, u32> case_id;
+    };
+    Vec<UnwindItem> unwind_items_;
+    UnorderedMap<u64, Vec<u32>> unwind_item_by_hash_;
+    UnorderedMap<Block*, Block*> park_epilogues_;
+    UnorderedMap<Block*, Block*> park_prologues_;
+    Inst* park_obj_slot_ = nullptr;
+    Inst* park_type_slot_ = nullptr;
     bool handlers() const { return prog_.has_handlers || !prog_.uncaught; }
     Inst* exc_flag_addr() { return global_addr(prog_.exc_active->id); }
     Block* landing() {
@@ -2151,8 +2180,215 @@ class Lowerer {
             if (cleanup_tests_pending_exception(a)) return true;
         return false;
     }
+    static bool can_share_cleanup(const Expr* e) {
+        if (!e) return true;
+        if (e->kind == ExprKind::StmtExpr) return false;
+        if (e->kind == ExprKind::Call && e->b) return false;
+        if (!can_share_cleanup(e->a)) return false;
+        if (!can_share_cleanup(e->b)) return false;
+        if (!can_share_cleanup(e->third())) return false;
+        for (const Expr* a : e->cargs())
+            if (!can_share_cleanup(a)) return false;
+        return true;
+    }
+    static u64 hash_cleanup_expr(const Expr* e) {
+        if (!e) return 0;
+        u64 h = u64(e->kind) * 0x9e3779b97f4a7c15ULL;
+        auto mix = [&](u64 v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+        mix(u64(reinterpret_cast<uintptr_t>(e->ty)));
+        mix(u64(e->ival));
+        mix(u64(reinterpret_cast<uintptr_t>(e->var)));
+        mix(u64(e->bit_width) | (u64(e->bit_offset) << 8) | (u64(e->id_reloc) << 16)
+            | (u64(e->xvalue) << 19) | (u64(e->in_union) << 20) | (u64(e->moved) << 21));
+        if (e->a) mix(hash_cleanup_expr(e->a));
+        if (e->b) mix(hash_cleanup_expr(e->b));
+        if (const Expr* t = e->third()) mix(hash_cleanup_expr(t));
+        for (const Expr* a : e->cargs()) mix(hash_cleanup_expr(a));
+        return h;
+    }
+    static bool same_cleanup_expr(const Expr* x, const Expr* y) {
+        if (x == y) return true;
+        if (!x || !y) return false;
+        if (x->kind != y->kind || x->ty != y->ty || x->ival != y->ival || x->var != y->var
+            || x->bit_width != y->bit_width || x->bit_offset != y->bit_offset
+            || x->id_reloc != y->id_reloc || x->xvalue != y->xvalue
+            || x->lv_comma != y->lv_comma || x->in_union != y->in_union
+            || x->moved != y->moved || x->vec_elem != y->vec_elem
+            || x->eager_select != y->eager_select)
+            return false;
+        const auto& xa = x->cargs();
+        const auto& ya = y->cargs();
+        if (xa.size() != ya.size()) return false;
+        if (!same_cleanup_expr(x->a, y->a)) return false;
+        if (!same_cleanup_expr(x->b, y->b)) return false;
+        if (!same_cleanup_expr(x->third(), y->third())) return false;
+        for (usize i = 0; i < xa.size(); ++i)
+            if (!same_cleanup_expr(xa[i], ya[i])) return false;
+        return true;
+    }
+    static void flatten_cleanup(Expr* root, Vec<Expr*>& out) {
+        Vec<Expr*> stk;
+        stk.push_back(root);
+        while (!stk.empty()) {
+            Expr* e = take_back(stk);
+            if (!e || e->kind == ExprKind::Int) continue;
+            if (e->kind == ExprKind::Comma) {
+                stk.push_back(e->b);
+                stk.push_back(e->a);
+                continue;
+            }
+            out.push_back(e);
+        }
+    }
+    Block* get_park_epilogue(Block* target) {
+        if (auto it = park_epilogues_.find(target); it != park_epilogues_.end()) return it->second;
+        if (prog_.exc_obj && prog_.exc_type && !park_obj_slot_) {
+            park_obj_slot_ = new_alloca(prog_.exc_obj->ty->size, prog_.exc_obj->ty->align);
+            park_type_slot_ = new_alloca(prog_.exc_type->ty->size, prog_.exc_type->ty->align);
+        }
+        Block* epi = new_block();
+        epi->cold = true;
+        park_epilogues_[target] = epi;
+        Block* sv = cur_;
+        set_block(epi);
+        Inst* parked = global_addr(prog_.exc_parked->id);
+        store(Types::int_type, parked, emit(Op::Sub, Ty::I32, {load(Types::int_type, parked), iconst(1, Ty::I32)}));
+        if (prog_.uncaught) {
+            Block* second = new_block();
+            second->cold = true;
+            Block* cont = new_block();
+            cont->cold = true;
+            cond_br(emit(Op::Ne, Ty::I32, {load(Types::int_type, exc_flag_addr()), iconst(0, Ty::I32)}), second, cont);
+            set_block(second);
+            emit(Op::Call, Ty::None)->callee = func_of(prog_.uncaught);
+            br(cont);
+            set_block(cont);
+        }
+        if (park_obj_slot_ && prog_.exc_obj && prog_.exc_type) {
+            store(prog_.exc_obj->ty, global_addr(prog_.exc_obj->id), load(prog_.exc_obj->ty, park_obj_slot_));
+            store(prog_.exc_type->ty, global_addr(prog_.exc_type->id), load(prog_.exc_type->ty, park_type_slot_));
+        }
+        store(Types::int_type, exc_flag_addr(), iconst(1, Ty::I32));
+        br(target);
+        set_block(sv);
+        return epi;
+    }
+    Block* get_park_prologue(Block* chain) {
+        if (auto it = park_prologues_.find(chain); it != park_prologues_.end()) return it->second;
+        Block* pro = new_block();
+        pro->cold = true;
+        park_prologues_[chain] = pro;
+        Block* sv = cur_;
+        set_block(pro);
+        if (park_obj_slot_ && prog_.exc_obj && prog_.exc_type) {
+            store(prog_.exc_obj->ty, park_obj_slot_, load(prog_.exc_obj->ty, global_addr(prog_.exc_obj->id)));
+            store(prog_.exc_type->ty, park_type_slot_, load(prog_.exc_type->ty, global_addr(prog_.exc_type->id)));
+        }
+        store(Types::int_type, exc_flag_addr(), iconst(0, Ty::I32));
+        Inst* parked = global_addr(prog_.exc_parked->id);
+        store(Types::int_type, parked, emit(Op::Add, Ty::I32, {load(Types::int_type, parked), iconst(1, Ty::I32)}));
+        br(chain);
+        set_block(sv);
+        return pro;
+    }
+    Block* emit_shared_cleanup_chain(const Vec<Expr*>& items, Block* tail) {
+        Vec<Pair<Inst*, u32>> cont_stores;
+        UnorderedSet<u32> used_in_chain;
+        Block* next = tail;
+        for (usize i = items.size(); i-- > 0;) {
+            Expr* item = items[i];
+            u64 eh = hash_cleanup_expr(item);
+            u32 uid = UINT32_MAX;
+            if (auto bit = unwind_item_by_hash_.find(eh); bit != unwind_item_by_hash_.end()) {
+                for (u32 cand : bit->second) {
+                    if (unwind_items_[cand].hash == eh && same_cleanup_expr(unwind_items_[cand].expr, item)) {
+                        uid = cand;
+                        break;
+                    }
+                }
+            }
+            if (uid != UINT32_MAX && used_in_chain.contains(uid)) {
+                Block* step = new_block();
+                step->cold = true;
+                Block* sv = cur_;
+                set_block(step);
+                value(item);
+                br(next);
+                set_block(sv);
+                next = step;
+                continue;
+            }
+            if (uid == UINT32_MAX) {
+                Block* step = new_block();
+                step->cold = true;
+                Block* sv = cur_;
+                set_block(step);
+                value(item);
+                Block* ex = cur_;
+                bool was_term = terminated();
+                if (!was_term) br(next);
+                set_block(sv);
+                if (was_term) {
+                    next = step;
+                    continue;
+                }
+                uid = u32(unwind_items_.size());
+                UnwindItem ui;
+                ui.hash = eh;
+                ui.expr = item;
+                ui.entry_blk = step;
+                ui.exit_blk = ex;
+                ui.next_blk = next;
+                unwind_items_.push_back(std::move(ui));
+                unwind_item_by_hash_[eh].push_back(uid);
+                used_in_chain.insert(uid);
+                next = step;
+                continue;
+            }
+            used_in_chain.insert(uid);
+            UnwindItem& ui = unwind_items_[uid];
+            if (!ui.disp_blk && ui.next_blk == next) {
+                next = ui.entry_blk;
+                continue;
+            }
+            if (!ui.disp_blk) {
+                ui.disp_blk = new_block();
+                ui.disp_blk->cold = true;
+                ui.cont_slot = new_alloca(4, 4);
+                ui.dflt_blk = ui.next_blk;
+                ui.case_id[ui.dflt_blk] = 0;
+                Block* old_to = ui.dflt_blk;
+                ui.exit_blk->succs.replace_first(old_to, ui.disp_blk);
+                if (auto* pos = std::find(old_to->preds.begin(), old_to->preds.end(), ui.exit_blk);
+                    pos != old_to->preds.end())
+                    old_to->preds.erase(pos);
+                ui.disp_blk->preds.push_back(ui.exit_blk);
+                ui.next_blk = nullptr;
+            }
+            auto [cit, fresh] = ui.case_id.try_emplace(next, u32(ui.cases.size() + 1));
+            if (fresh) ui.cases.push_back({u64(cit->second), u64(cit->second), next});
+            cont_stores.push_back({ui.cont_slot, cit->second});
+            next = ui.entry_blk;
+        }
+        if (cont_stores.empty()) return next;
+        Block* stub = new_block();
+        stub->cold = true;
+        Block* sv = cur_;
+        set_block(stub);
+        for (auto [slot, cid] : cont_stores)
+            store(Types::int_type, slot, iconst(i64(cid), Ty::I32));
+        br(next);
+        set_block(sv);
+        return stub;
+    }
     void unwind(Expr* cleanup) {
-        bool park = prog_.exc_parked && cleanup_tests_pending_exception(cleanup);
+        Vec<Expr*> items;
+        flatten_cleanup(cleanup, items);
+        if (items.empty()) return;
+        bool park = false;
+        if (prog_.exc_parked)
+            for (const Expr* item : items)
+                if (cleanup_tests_pending_exception(item)) { park = true; break; }
         Inst* parked = nullptr;
         Inst* obj_addr = nullptr;
         Inst* type_addr = nullptr;
@@ -2171,7 +2407,7 @@ class Lowerer {
                 Types::int_type, parked, emit(Op::Add, Ty::I32, {load(Types::int_type, parked), iconst(1, Ty::I32)})
             );
         }
-        value(cleanup);
+        for (Expr* item : items) value(item);
         if (!park) return;
         store(Types::int_type, parked, emit(Op::Sub, Ty::I32, {load(Types::int_type, parked), iconst(1, Ty::I32)}));
         if (prog_.uncaught) {
@@ -2190,8 +2426,47 @@ class Lowerer {
         store(Types::int_type, exc_flag_addr(), iconst(1, Ty::I32));
     }
     void exc_check(Expr* cleanup, bool always = false) {
-        Block* l = new_block();
+        bool terminate = landings_.empty() && src_->strict_noexcept && prog_.uncaught;
+        Block* target = landing();
+        Block* l = nullptr;
+        if (terminate || cleanup->kind == ExprKind::Int) {
+            l = target;
+        } else {
+            Vec<Expr*> items;
+            flatten_cleanup(cleanup, items);
+            if (items.empty()) {
+                l = target;
+            } else {
+                bool shareable = true;
+                for (const Expr* item : items)
+                    if (!can_share_cleanup(item)) { shareable = false; break; }
+                if (shareable) {
+                    bool park = false;
+                    if (prog_.exc_parked)
+                        for (const Expr* item : items)
+                            if (cleanup_tests_pending_exception(item)) { park = true; break; }
+                    if (park) {
+                        Block* epi = get_park_epilogue(target);
+                        Block* chain = emit_shared_cleanup_chain(items, epi);
+                        l = get_park_prologue(chain);
+                    } else {
+                        l = emit_shared_cleanup_chain(items, target);
+                    }
+                }
+            }
+        }
         Block* cont = new_block();
+        if (l) {
+            if (always) {
+                br(l);
+            } else {
+                Inst* flag = load(Types::int_type, exc_flag_addr());
+                cond_br(emit(Op::Ne, Ty::I32, {flag, iconst(0, Ty::I32)}), l, cont);
+            }
+            set_block(cont);
+            return;
+        }
+        l = new_block();
         if (always) {
             br(l);
         } else {
@@ -2199,9 +2474,8 @@ class Lowerer {
             cond_br(emit(Op::Ne, Ty::I32, {flag, iconst(0, Ty::I32)}), l, cont);
         }
         set_block(l);
-        bool terminate = landings_.empty() && src_->strict_noexcept && prog_.uncaught;
-        if (cleanup->kind != ExprKind::Int && !terminate) unwind(cleanup);
-        br(landing());
+        unwind(cleanup);
+        br(target);
         set_block(cont);
     }
     void try_stmt(Stmt* s) {
@@ -3472,7 +3746,7 @@ class Lowerer {
                         return iconst(0, Ty::I64);
                     }
                 if (Inst* v = vector_builtin(e)) return v;
-                if (!e->fn->body && !e->fn->link && !e->fn->ty->base->is_aggregate()
+                if (!opts_.unit_mode && !e->fn->body && !e->fn->link && !e->fn->ty->base->is_aggregate()
                     && (e->fn->attrs & FnAttr::Weak)) {
                     for (Expr* a : e->cargs()) value(a);
                     if (e->fn->ty->base->is_float()) return fconst(0);

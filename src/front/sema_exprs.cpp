@@ -769,7 +769,7 @@ __attribute__((noinline)) void Parser::brace_narrowing_check(Expr* x, const Type
         && x->ival <= 255)
         n = 0;
     if (n && sfinae_) sfinae_fail_ = true;
-    else if (n == 2)
+    else if (n == 2 && warn_on(Warn::Narrowing))
         fatal(x->loc, "narrowing conversion of a constant from '{}' to '{}' in a braced initializer",
               Types::display(x->ty), Types::display(to));
     else if (n == 1 && warn_on(Warn::Narrowing) && !bit_field_fits(x, to))
@@ -2530,7 +2530,10 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
         return comma(set, select(l->ty, l->a, to_b, to_c, l->loc));
     }
     if (cxx() && l->ty->is_scalar()) l = lvalue_node(l);
-    if (!l->is_lvalue() || (cxx() && l->xvalue && l->ty->is_scalar())) fatal(l->loc, "expression is not assignable");
+    if (!l->is_lvalue() || (cxx() && l->xvalue && l->ty->is_scalar())) {
+        if (in_pattern_ || is_dependent(l->ty) || is_dependent(r->ty)) return bin(ExprKind::Assign, l->ty, l, r);
+        fatal(l->loc, "expression is not assignable");
+    }
     if (l->ty->is_owning()) return assign_owning(l, r, user);
     if (l->ty->is_struct()) {
         if (is_function_wrapper(l->ty)) {
@@ -2973,7 +2976,8 @@ Expr* Parser::deref(Expr* e, SrcLoc loc) {
         fatal(loc, "dereferencing 'void*'");
     }
     if (e->kind == ExprKind::AddrOf && same_type(e->a->ty, e->ty->base)
-        && !(cxx() && ((e->ty->pcv | e->ty->base->cv) & ~e->a->ty->cv & (Type::cv_const | Type::cv_volatile))))
+        && !(cxx() && ((e->ty->pcv | e->ty->base->cv) & ~e->a->ty->cv & (Type::cv_const | Type::cv_volatile)))
+        && !(cxx() && obj_const(e->a) && !((e->ty->pcv | e->ty->base->cv) & Type::cv_const)))
         return e->a;
     return at_operator(pointee_obj(e->ty->base, e), ExprKind::Deref, loc);
 }

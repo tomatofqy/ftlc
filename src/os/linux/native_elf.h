@@ -144,6 +144,8 @@ inline bool parse_elf_shared(StringView d, const String& path, NativeSharedLib& 
             if (st_shndx == 0 || (bind != 1 && bind != 2) || vis == 1 || vis == 2) continue;
             StringView nm = cstr_at(strtab, st_name);
             if (nm.empty()) continue;
+            if (usize at = nm.find("@@"); at != StringView::npos) nm = nm.substr(0, at);
+            if (nm.empty()) continue;
             bool is_func = stype == 2 /* STT_FUNC */ || stype == 10 /* STT_GNU_IFUNC */;
             NativeSym s{String(nm), st_size, is_func, bind == 2, out.soname};
             merge_sym(out.syms, s);
@@ -182,6 +184,8 @@ inline bool parse_elf_relocatable_syms(StringView d, UnorderedMap<String, Native
             u8 bind = st_info >> 4, stype = st_info & 0xf, vis = st_other & 3;
             if (st_shndx == 0 || (bind != 1 && bind != 2) || vis == 1 || vis == 2) continue;
             StringView nm = cstr_at(strtab, st_name);
+            if (nm.empty()) continue;
+            if (usize at = nm.find("@@"); at != StringView::npos) nm = nm.substr(0, at);
             if (nm.empty()) continue;
             bool is_func = stype == 2 /* STT_FUNC */ || stype == 10 /* STT_GNU_IFUNC */;
             NativeSym s{String(nm), st_size, is_func, bind == 2, {}};

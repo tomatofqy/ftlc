@@ -75,7 +75,7 @@ static usize type_end(const Vec<Token>& toks, usize k) {
         return (t >= Tok::KwInt && t <= Tok::KwFloat && t != Tok::KwBool2) || t == Tok::KwAuto;
     };
     while (toks[k].kind == Tok::KwConst || toks[k].kind == Tok::KwVolatile || toks[k].kind == Tok::KwTypename
-           || toks[k].kind == Tok::KwStruct || toks[k].kind == Tok::KwClass)
+           || toks[k].kind == Tok::KwStruct || toks[k].kind == Tok::KwClass || toks[k].kind == Tok::KwEnum)
         ++k;
     if (builtin(toks[k].kind)) {
         while (builtin(toks[k].kind) || toks[k].kind == Tok::KwConst || toks[k].kind == Tok::KwVolatile) ++k;
@@ -122,7 +122,7 @@ template <class F> static usize signature_tokens(const Vec<Token>& toks, usize k
                 moved.push_back({type_end(toks, j + 1), j});
                 continue;
             }
-            bool qualifier = tk == Tok::KwTypename || tk == Tok::KwStruct || tk == Tok::KwClass
+            bool qualifier = tk == Tok::KwTypename || tk == Tok::KwStruct || tk == Tok::KwClass || tk == Tok::KwEnum
                 || (tk == Tok::ColonColon && (j == first || ns_qual));
             ns_qual = tk == Tok::Ident && !tparam(j) && toks[j + 1].kind == Tok::ColonColon && toks[j + 2].kind != Tok::Star;
             if (j != nm && !cv && !qualifier && !ns_qual) each(n, j);
@@ -2501,8 +2501,14 @@ void Parser::template_decl(TemplateDef* pre) {
         if (const Entry* e = qn == qual_none ? lookup(peek(qe).sym) : lookup_q(qn, peek(qe).sym);
             e && e->kind == EntryKind::Type && static_cast<Type*>(e->p)->is_struct()) {
             usize j = pos_ + qe + 1;
-            if (class_body_after(j)) {
-                Type* cls = static_cast<Type*>(e->p);
+            Type* cls = static_cast<Type*>(e->p);
+            while (cls && cls->is_struct() && cls->sd && toks_[j].kind == Tok::ColonColon
+                   && toks_[j + 1].kind == Tok::Ident && toks_[j + 2].kind == Tok::ColonColon) {
+                complete_lazy(cls);
+                cls = cls->sd->nested_named(toks_[j + 1].sym);
+                j += 2;
+            }
+            if (cls && cls->is_struct() && cls->sd && class_body_after(j)) {
                 td->is_class = true;
                 td->name = toks_[j + 1].sym;
                 td->pos = j;
@@ -3624,8 +3630,10 @@ bool Parser::expand_pattern_arg(Vec<TArg>& v, bool value, const TParamDef* tp, b
             continue;
         }
         saw_ellipsis_ = false;
-        bool sv_targ = exchange(in_type_arg_, in_type_arg_ || in_runtime());
+        bool sv_targ = exchange(in_type_arg_, true);
+        bool sv_lazy = exchange(decl_types_lazy_, decl_types_lazy_ || !in_runtime());
         Type* t = type_name();
+        decl_types_lazy_ = sv_lazy;
         in_type_arg_ = sv_targ;
         saw_ellipsis_ = false;
         pop_scope();
@@ -3761,6 +3769,8 @@ Vec<TArg> Parser::parse_template_arg_list(TemplateDef* td_in, const Vec<Template
                 usize at = pos_;
                 Tok after = Tok::Eof;
                 softly([&] {
+                    Override sv_targ(in_type_arg_, true);
+                    Override sv_lazy(decl_types_lazy_, decl_types_lazy_ || !in_runtime());
                     type_name();
                     after = peek().kind;
                     return true;
@@ -3805,7 +3815,12 @@ Vec<TArg> Parser::parse_template_arg_list(TemplateDef* td_in, const Vec<Template
                 TArg a;
                 a.set_tt(t);
                 v.push_back(a);
-            } else if (Type* lt = type_param ? lone_type_id() : nullptr) {
+            } else if (Type* lt = [&]() -> Type* {
+                           if (!type_param) return nullptr;
+                           Override sv_targ(in_type_arg_, true);
+                           Override sv_lazy(decl_types_lazy_, decl_types_lazy_ || !in_runtime());
+                           return lone_type_id();
+                       }()) {
                 saw_ellipsis_ = false;
                 v.push_back({lt, 0});
             } else if (type_param && expand_pattern_arg(v)) {
@@ -4278,7 +4293,7 @@ Type* Parser::nttp_int_type_of(TemplateDef* td, const TParamDef* tp) {
         t = type_name();
         pos_ = sv;
     } else if (k == s || (k == s + 1 && toks_[s].kind == Tok::KwConst)) {
-        if (toks_[k].kind == Tok::KwTypename) return nttp_type_parsed(td, tp);
+        if (toks_[k].kind == Tok::KwTypename || toks_[k].kind == Tok::KwEnum) return nttp_type_parsed(td, tp);
         if (toks_[k].kind != Tok::Ident && toks_[k].kind != Tok::ColonColon) return nullptr;
         if (toks_[k].kind == Tok::Ident && tparam_index(td, toks_[k].sym) != SIZE_MAX) return nullptr;
         if (td->owner && td->owner->is_struct()) return nttp_type_parsed(td, tp);
@@ -5575,6 +5590,7 @@ usize Parser::defining_base(const TemplateDef* td) const {
 }
 
 Type* Parser::instantiate_class_new(TemplateDef* td, Vec<TArg>& args, String& key) {
+    Override no_tree(tree_mode_, false);
     Override no_lambda(lambda_auto_types_, nullptr);
     static const u32 make_seq_sym = interner().intern("__ftl_make_seq");
     if (td->runtime && args.size() == 2 && args[0].ty && !args[1].ty && td->name == make_seq_sym) {
@@ -6417,6 +6433,11 @@ usize Parser::defining_index(const Type* t, int depth) const {
 }
 
 void Parser::complete_lazy_slow(const Type* t) {
+    Override no_tree(tree_mode_, false);
+    Override sv_trailing(trailing_ret_, false);
+    Override sv_req(last_requires_, usize(0));
+    Override sv_ret_cv(last_ret_cv_, u8(0));
+    Override sv_decl_cv(decl_cv_, u8(0));
     if (complete_nested(t)) return;
     auto it = lazy_insts_.find(t);
     if (it == lazy_insts_.end()) return;
@@ -6426,7 +6447,19 @@ void Parser::complete_lazy_slow(const Type* t) {
     l.st->sd->lazy = false;
     bool sv_lazy_types = exchange(decl_types_lazy_, false);
     l.st->sd->bindings.clear();
-    if (l.td->partials.empty() || !instantiate_partial(l.td, l.args, l.key, l.st)) instance_now(l.td, l.args, l.key, l.st);
+    bool sfinae_incomplete = soft_depth > 0 && !l.td->runtime && !l.td->partials.empty()
+        && ((l.owner && !l.owner->complete) || names_incomplete(l.args));
+    if (l.td->partials.empty() || !instantiate_partial(l.td, l.args, l.key, l.st)) {
+        instance_now(l.td, l.args, l.key, l.st);
+        if (sfinae_incomplete && l.st->sd->fields.empty() && l.st->sd->methods.empty()
+            && l.st->sd->nested.empty() && l.st->sd->member_templates.empty()
+            && l.st->sd->nested_templates.empty() && l.st->sd->statics.empty()) {
+            if (auto ci = l.td->class_inst.find(l.key); ci != l.td->class_inst.end() && ci->second == l.st)
+                l.td->class_inst.erase(ci);
+            for (InstHit& h : inst_hits_)
+                if (h.td == l.td) h.td = nullptr;
+        }
+    }
     decl_types_lazy_ = sv_lazy_types;
 }
 
@@ -6462,6 +6495,10 @@ int Parser::lazy_mark(TemplateDef* td) {
 }
 
 void Parser::instance_body(TemplateDef* td, TemplateDef* ps, Type* st) {
+    Override sv_trailing(trailing_ret_, false);
+    Override sv_req(last_requires_, usize(0));
+    Override sv_ret_cv(last_ret_cv_, u8(0));
+    Override sv_decl_cv(decl_cv_, u8(0));
     StructDef* sd = st->sd;
     SavedState s = enter_template(td->ns);
     pos_ = ps ? ps->body_pos : td->pos + 2;

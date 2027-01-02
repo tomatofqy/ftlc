@@ -452,6 +452,8 @@ bool Parser::converts_to_number_only(Type* cls) {
         if (f->kind == TypeKind::Ptr || f->kind == TypeKind::Array) {
             const Type* b = Types::unqual(f->base);
             ok = f->nullp || (b->kind == TypeKind::Char && !b->alt && !b->chr);
+        } else if (f->is_integer() && null_ptr_const(e)) {
+            ok = true;
         } else {
             ok = f->is_struct() && !f->is_vector() && (!f->sd->str_view || how == OwnInit::Direct);
             if (ok && f->is_class() && !f->sd->str_view && converts_to_number_only(f))
@@ -721,6 +723,11 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
                 if (wg == w->var) {
                     std::memcpy(g->data().data() + off, wg->data().data(), target_ptr_size);
                     prog_.weak_inits.push_back({g, off, wf});
+                    if (prog_.ir_link && wg->cdata().size() >= 8) {
+                        i64 id = 0;
+                        std::memcpy(&id, wg->cdata().data(), 8);
+                        if (id) add_global_id_reloc(g, off, u8(target_ptr_size), 0, id);
+                    }
                     return;
                 }
     }

@@ -225,6 +225,86 @@ template <class C, class Tr> class CLS : public S<C, Tr> {                      
 };
 __FTL_SPANSTREAM(basic_ospanstream, basic_ostream, ios_base::out, | ios_base::out)
 __FTL_SPANSTREAM(basic_spanstream, basic_iostream, ios_base::in | ios_base::out, )
+//@section strstream backward/strstream
+class strstreambuf : public basic_streambuf<char> {
+  char* __d = nullptr;
+  long __n = 0;
+  bool __dyn = false;
+  bool __frz = false;
+
+ public:
+  explicit strstreambuf(long alsize = 0) : __dyn(true) {
+    long c = alsize > 0 ? alsize : 64;
+    __d = (char*)malloc((unsigned long)c);
+    if (__d) __n = c, setp(__d, __d + __n), setg(__d, __d, __d);
+  }
+  strstreambuf(char* gnext, long n, char* pbeg = nullptr) {
+    long sz = n > 0 ? n : n == 0 && gnext ? (long)strlen(gnext) : 0x7fffffffL;
+    __d = gnext, __n = sz;
+    if (pbeg) setp(pbeg, pbeg + sz), setg(gnext, gnext, pbeg);
+    else setp(gnext, gnext + sz), setg(gnext, gnext, gnext + sz);
+  }
+  strstreambuf(const char* gnext, long n) : strstreambuf(const_cast<char*>(gnext), n, nullptr) {}
+  ~strstreambuf() override {
+    if (__dyn && !__frz && __d) free(__d);
+  }
+  void freeze(bool f = true) { __frz = f; }
+  char* str() {
+    freeze(true);
+    return __d;
+  }
+  int pcount() const { return pptr() ? (int)(pptr() - pbase()) : 0; }
+
+ protected:
+  int overflow(int c = -1) override {
+    if (c == -1) return 0;
+    if (!__dyn || __frz) return -1;
+    long cur = pptr() - pbase();
+    long nc = __n ? __n * 2 : 64;
+    char* nd = (char*)realloc(__d, (unsigned long)nc);
+    if (!nd) return -1;
+    __d = nd, __n = nc;
+    setp(__d, __d + __n);
+    pbump((int)cur);
+    *pptr() = (char)c;
+    pbump(1);
+    return c;
+  }
+};
+class ostrstream : public basic_ostream<char> {
+  strstreambuf __sb;
+
+ public:
+  ostrstream() : basic_ostream<char>(&__sb), __sb() {}
+  ostrstream(char* s, int n, int mode = ios_base::out) : basic_ostream<char>(&__sb), __sb(s, n, (mode & ios_base::app) ? s + strlen(s) : s) {}
+  strstreambuf* rdbuf() const { return const_cast<strstreambuf*>(&__sb); }
+  void freeze(bool f = true) { __sb.freeze(f); }
+  char* str() { return __sb.str(); }
+  int pcount() const { return __sb.pcount(); }
+};
+class istrstream : public basic_istream<char> {
+  strstreambuf __sb;
+
+ public:
+  explicit istrstream(const char* s) : basic_istream<char>(&__sb), __sb(s, 0) {}
+  istrstream(const char* s, long n) : basic_istream<char>(&__sb), __sb(s, n) {}
+  explicit istrstream(char* s) : basic_istream<char>(&__sb), __sb(s, 0) {}
+  istrstream(char* s, long n) : basic_istream<char>(&__sb), __sb(s, n) {}
+  strstreambuf* rdbuf() const { return const_cast<strstreambuf*>(&__sb); }
+  char* str() { return __sb.str(); }
+};
+class strstream : public basic_iostream<char> {
+  strstreambuf __sb;
+
+ public:
+  strstream() : basic_iostream<char>(&__sb), __sb() {}
+  strstream(char* s, int n, int mode = ios_base::in | ios_base::out)
+      : basic_iostream<char>(&__sb), __sb(s, n, (mode & ios_base::app) ? s + strlen(s) : s) {}
+  strstreambuf* rdbuf() const { return const_cast<strstreambuf*>(&__sb); }
+  void freeze(bool f = true) { __sb.freeze(f); }
+  char* str() { return __sb.str(); }
+  int pcount() const { return __sb.pcount(); }
+};
 //@section *
 constexpr int __ftl_len_cmp(unsigned long a, unsigned long b) {
   long d = (long)(a - b);

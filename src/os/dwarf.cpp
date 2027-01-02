@@ -34,7 +34,14 @@ struct Files {
     }
 };
 
-Pair<u32, u32> source_of(Files& files, u32 expanded) {
+Pair<u32, u32> source_of(Files& files, u32 expanded, const IR::Module& m) {
+    if (!m.debug_locs.empty()) {
+        u32 idx = expanded & ~IR::body_line_flag;
+        if (idx == 0 || idx > m.debug_locs.size()) return {0, 0};
+        auto [fi, li] = m.debug_locs[idx - 1];
+        if (fi >= m.debug_files.size()) return {0, 0};
+        return {files.of(m.debug_files[fi].c_str()), li};
+    }
     const char* file = nullptr;
     u32 line = 0;
     expanded &= ~IR::body_line_flag;
@@ -42,19 +49,25 @@ Pair<u32, u32> source_of(Files& files, u32 expanded) {
     return {files.of(file), line};
 }
 
-String line_program(const LinkImage& img, u64 text, Files& files) {
+String line_program(const LinkImage& img, u64 text, Files& files, const IR::Module& m, Vec<DwarfReloc>* relocs) {
     String prog;
+    Vec<Pair<usize, i64>> addr_relocs;
     for (const FuncDebug& d : img.funcs) {
         if (d.lines.empty()) continue;
         bool open = false;
         u32 file = 1, line = 1, at = 0;
         for (auto [pos, expanded] : d.lines) {
             if (pos >= d.end) break;
-            auto [fi, li] = source_of(files, expanded);
+            auto [fi, li] = source_of(files, expanded, m);
             if (!fi) continue;
             if (!open) {
                 prog += '\0', put_uleb(prog, 9), prog += '\x02';
-                put_le<u64>(prog, text + pos);
+                if (relocs) {
+                    addr_relocs.push_back({prog.size(), i64(pos)});
+                    put_le<u64>(prog, 0);
+                } else {
+                    put_le<u64>(prog, text + pos);
+                }
                 open = true, at = pos;
             }
             if (fi != file) prog += '\x04', put_uleb(prog, fi), file = fi;
@@ -78,12 +91,15 @@ String line_program(const LinkImage& img, u64 text, Files& files) {
     for (StringView f : files.names) cstr(out, f), put_uleb(out, 0), put_uleb(out, 0), put_uleb(out, 0);
     out += '\0';
     patch_le<u32>(out, 6, u32(out.size() - header_start));
+    usize prog_base = out.size();
     out += prog;
+    if (relocs)
+        for (auto [at, addend] : addr_relocs) relocs->push_back({prog_base + at, addend, 1, 0});
     patch_le<u32>(out, 0, u32(out.size() - 4));
     return out;
 }
 
-String frame_section(const LinkImage& img, u64 text) {
+String frame_section(const LinkImage& img, u64 text, Vec<DwarfReloc>* relocs) {
     String out;
     constexpr u8 dw_rsp = 7, dw_ra = 16;
     put_le<u32>(out, 0);
@@ -101,8 +117,14 @@ String frame_section(const LinkImage& img, u64 text) {
         if (!d.has_cfi || d.end <= d.start) continue;
         usize start = out.size();
         put_le<u32>(out, 0);
+        if (relocs) relocs->push_back({out.size(), 0, 2, 2});
         put_le<u32>(out, 0);
-        put_le<u64>(out, text + d.start);
+        if (relocs) {
+            relocs->push_back({out.size(), i64(d.start), 2, 0});
+            put_le<u64>(out, 0);
+        } else {
+            put_le<u64>(out, text + d.start);
+        }
         put_le<u64>(out, d.end - d.start);
         if (d.outermost) out += '\x07', put_uleb(out, dw_ra);
         CfiRow cur{d.start, 8, dw_rsp, 0};
@@ -194,11 +216,13 @@ String abbrev_section() {
     return o;
 }
 
-String info_section(const LinkImage& img, u64 text, Files& files, const IR::Module& m, const Vec<u64>& glob_addr) {
+String info_section(const LinkImage& img, u64 text, Files& files, const IR::Module& m, const Vec<u64>& glob_addr,
+                    Vec<DwarfReloc>* relocs) {
     const Vec<IR::DebugType>& types = m.debug_types;
     String o;
     put_le<u32>(o, 0);
     put_le<u16>(o, 4);
+    if (relocs) relocs->push_back({o.size(), 0, 0, 3});
     put_le<u32>(o, 0);
     o += '\x08';
     put_uleb(o, AbbrevCu);
@@ -207,8 +231,14 @@ String info_section(const LinkImage& img, u64 text, Files& files, const IR::Modu
     cstr(o, img.input ? img.input : "");
     String cwd = current_dir();
     cstr(o, cwd.empty() ? "." : StringView(cwd));
-    put_le<u64>(o, text);
+    if (relocs) {
+        relocs->push_back({o.size(), 0, 0, 0});
+        put_le<u64>(o, 0);
+    } else {
+        put_le<u64>(o, text);
+    }
     put_le<u64>(o, img.code_size);
+    if (relocs) relocs->push_back({o.size(), 0, 0, 1});
     put_le<u32>(o, 0);
     Vec<u32> type_at(types.size(), 0);
     Vec<Pair<usize, i32>> refs;
@@ -287,7 +317,7 @@ String info_section(const LinkImage& img, u64 text, Files& files, const IR::Modu
     }
     for (const FuncDebug& d : img.funcs) {
         if (d.lines.empty() || !d.func->decl_line || d.end <= d.entry) continue;
-        auto [fi, li] = source_of(files, d.func->decl_line);
+        auto [fi, li] = source_of(files, d.func->decl_line, m);
         if (!fi) continue;
         const Vec<IR::DebugVar>& vars = d.func->debug_vars;
         bool any = false;
@@ -298,7 +328,12 @@ String info_section(const LinkImage& img, u64 text, Files& files, const IR::Modu
         }
         put_uleb(o, ret >= 0 ? (any ? AbbrevSubVarsTyped : AbbrevSubTyped) : any ? AbbrevSubVars : AbbrevSub);
         name(o, d.func->name);
-        put_le<u64>(o, text + d.entry);
+        if (relocs) {
+            relocs->push_back({o.size(), i64(d.entry), 0, 0});
+            put_le<u64>(o, 0);
+        } else {
+            put_le<u64>(o, text + d.entry);
+        }
         put_le<u64>(o, d.end - d.entry);
         put_uleb(o, fi), put_uleb(o, li);
         o += char(!(d.func->attrs & FnAttr::Internal));
@@ -339,18 +374,19 @@ String info_section(const LinkImage& img, u64 text, Files& files, const IR::Modu
 }
 
 Vec<Pair<const char*, String>> dwarf_sections(
-    const LinkImage& img, u64 text, const IR::Module& m, const Vec<u64>& glob_addr
+    const LinkImage& img, u64 text, const IR::Module& m, const Vec<u64>& glob_addr,
+    Vec<DwarfReloc>* relocs
 ) {
     Files files;
     if (img.input) files.of(img.input);
-    String info = info_section(img, text, files, m, glob_addr);
-    String line = line_program(img, text, files);
+    String info = info_section(img, text, files, m, glob_addr, relocs);
+    String line = line_program(img, text, files, m, relocs);
     Vec<Pair<const char*, String>> out;
     out.push_back({".debug_info", std::move(info)});
     out.push_back({".debug_abbrev", abbrev_section()});
     out.push_back({".debug_line", std::move(line)});
     if (any_of(img.funcs, [](const FuncDebug& d) { return d.has_cfi; }))
-        out.push_back({".debug_frame", frame_section(img, text)});
+        out.push_back({".debug_frame", frame_section(img, text, relocs)});
     return out;
 }
 

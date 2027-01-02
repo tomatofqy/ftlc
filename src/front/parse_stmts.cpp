@@ -2379,7 +2379,7 @@ void Parser::declared_type(const DeclSpec& ds, Type*& ty, u8& dcv, Expr*& init, 
                 t = src->ty;
                 rref = q && q->kind == ExprKind::Var && q->var->ty->kind == TypeKind::Ref && q->var->ty->rref;
             }
-            bool proxy = cxx() && !is_ref && !ds.decltype_auto && vector_bool_element(src);
+            bool proxy = cxx() && !is_ref && !ds.decltype_auto && vector_bool_element(src) && !obj_const(src);
             is_ref |= proxy;
             deduced = t;
             const Type* d = ty->kind == TypeKind::Ref ? ty->base : ty;
@@ -3603,7 +3603,7 @@ Stmt* Parser::finish_return(Expr* e, const ReturnSyntax& syntax) {
     Vec<Stmt*> cleanup;
     if (value_stmt && ret_slot_ && has_exc_ && cxx() && rt->is_class() && elem_needs_dtor(rt)) {
         usize i = live_.size();
-        while (i > 0 && live_[i - 1].depth > fn_depth_) --i;
+        while (i > live_floor_ && live_[i - 1].depth > fn_depth_) --i;
         Vec<LiveObj> dying(live_.begin() + i, live_.end());
         usize cand_at = SIZE_MAX;
         for (usize k = 0; k < dying.size(); ++k)
@@ -3634,7 +3634,7 @@ Stmt* Parser::finish_return(Expr* e, const ReturnSyntax& syntax) {
             for (usize i = min(stmt_temp_mark_, temps_.size()); i-- > stmt_expr_outer_mark_;)
                 if (Expr* d = temp_destroy(temps_[i])) cleanup.push_back(expr_stmt(d, loc));
             usize i = live_.size();
-            while (i > 0 && live_[i - 1].depth > stmt_expr_depth_) --i;
+            while (i > live_floor_ && live_[i - 1].depth > stmt_expr_depth_) --i;
             inner.assign(live_.begin() + i, live_.end());
             live_.resize(i);
         }
@@ -3735,6 +3735,535 @@ Stmt* Parser::list_expansion() {
     return loop;
 }
 
+Stmt* Parser::omp_stmt(SrcLoc loc) {
+    expect(Tok::PragmaOmp);
+    expect(Tok::LParen);
+    usize clause_end = closer(pos_ - 1);
+    auto tok_word = [&](const Token& tk) -> StringView {
+        if (tk.kind == Tok::Ident) return interner().name(tk.sym);
+        if (const char* kw = keyword_text(tk.kind)) return kw;
+        return {};
+    };
+    auto skip_parens = [&] {
+        if (pos_ < clause_end && is(Tok::LParen)) pos_ = min(clause_end, closer(pos_) + 1);
+    };
+    StringView dir;
+    if (pos_ < clause_end) {
+        dir = tok_word(peek());
+        next();
+    }
+    bool is_parallel = dir == "parallel";
+    bool is_for = dir == "for";
+    bool is_critical = dir == "critical";
+    bool is_atomic = dir == "atomic";
+    bool is_flush = dir == "flush" || dir == "taskwait";
+    bool is_barrier = dir == "barrier";
+    bool is_master = dir == "master";
+    bool is_single = dir == "single";
+    if (is_parallel && pos_ < clause_end && (is(Tok::KwFor) || tok_word(peek()) == "for")) {
+        is_for = true;
+        next();
+    }
+    if (pos_ < clause_end && tok_word(peek()) == "simd") next();
+
+    u64 crit_key = 0;
+    if (is_critical && pos_ < clause_end && is(Tok::LParen)) {
+        next();
+        if (pos_ < clause_end && is(Tok::Ident)) {
+            crit_key = Ftl::fnv1a(interner().name(peek().sym));
+            if (!crit_key) crit_key = 1;
+            next();
+        }
+        if (pos_ < clause_end && is(Tok::RParen)) next();
+    }
+
+    Expr* num_threads_expr = nullptr;
+    Expr* if_expr = nullptr;
+    Expr* chunk_expr = nullptr;
+    bool is_dynamic = false;
+    int collapse_n = 1;
+    Vec<u32> priv_syms, firstpriv_syms;
+    struct OmpRed {
+        Tok op = Tok::Plus;
+        StringView op_word;
+        u32 sym = 0;
+    };
+    Vec<OmpRed> reductions;
+
+    while (pos_ < clause_end) {
+        StringView cw = tok_word(peek());
+        next();
+        if (cw == "num_threads" && pos_ < clause_end && is(Tok::LParen)) {
+            usize end = closer(pos_);
+            next();
+            if (pos_ < end) num_threads_expr = assignment();
+            pos_ = min(clause_end, end + 1);
+        } else if (cw == "if" && pos_ < clause_end && is(Tok::LParen)) {
+            usize end = closer(pos_);
+            next();
+            if (pos_ + 1 < end && tok_word(peek()) == "parallel" && peek(1).kind == Tok::Colon) pos_ += 2;
+            if (pos_ < end) if_expr = expression();
+            pos_ = min(clause_end, end + 1);
+        } else if (cw == "schedule" && pos_ < clause_end && is(Tok::LParen)) {
+            usize end = closer(pos_);
+            next();
+            while (pos_ + 1 < end && peek(1).kind == Tok::Colon) pos_ += 2;
+            if (pos_ < end) {
+                StringView sk = tok_word(peek());
+                is_dynamic = sk == "dynamic" || sk == "guided";
+                next();
+            }
+            if (pos_ < end && accept(Tok::Comma) && pos_ < end) chunk_expr = assignment();
+            pos_ = min(clause_end, end + 1);
+        } else if (cw == "collapse" && pos_ < clause_end && is(Tok::LParen)) {
+            usize end = closer(pos_);
+            next();
+            if (pos_ < end) {
+                Expr* ce = fold(assignment());
+                if (ce && ce->kind == ExprKind::Int && ce->ival >= 1 && ce->ival <= 2) collapse_n = int(ce->ival);
+            }
+            pos_ = min(clause_end, end + 1);
+        } else if ((cw == "private" || cw == "firstprivate") && pos_ < clause_end && is(Tok::LParen)) {
+            usize end = closer(pos_);
+            next();
+            Vec<u32>& dst = cw == "private" ? priv_syms : firstpriv_syms;
+            while (pos_ < end) {
+                if (is(Tok::Ident)) {
+                    dst.push_back(peek().sym);
+                    next();
+                } else if (!accept(Tok::Comma)) {
+                    next();
+                }
+            }
+            pos_ = min(clause_end, end + 1);
+        } else if (cw == "reduction" && pos_ < clause_end && is(Tok::LParen)) {
+            usize end = closer(pos_);
+            next();
+            Tok op = Tok::Plus;
+            StringView op_w;
+            if (pos_ < end) {
+                if (is(Tok::Ident)) op_w = interner().name(peek().sym);
+                else op = peek().kind;
+                next();
+            }
+            if (pos_ < end && is(Tok::Colon)) next();
+            while (pos_ < end) {
+                if (is(Tok::Ident)) {
+                    reductions.push_back({op, op_w, peek().sym});
+                    next();
+                } else if (!accept(Tok::Comma)) {
+                    next();
+                }
+            }
+            pos_ = min(clause_end, end + 1);
+        } else {
+            skip_parens();
+        }
+    }
+    pos_ = clause_end + 1;
+
+    if (is_flush) return expr_stmt(rt_call("__ftl_omp_flush", {}, loc), loc);
+    if (is_barrier) return expr_stmt(rt_call("__ftl_omp_barrier", {}, loc), loc);
+    if (is_critical || is_atomic) {
+        u64 k = is_atomic ? 0x9e3779b97f4a7c15ULL : crit_key;
+        Expr* k_arg = int_lit(i64(k), ulong_type, loc);
+        Stmt* enter = expr_stmt(rt_call("__ftl_omp_critical_enter_key", {k_arg}, loc), loc);
+        Stmt* inner = scoped_statement();
+        Stmt* exit = expr_stmt(rt_call("__ftl_omp_critical_exit_key", {int_lit(i64(k), ulong_type, loc)}, loc), loc);
+        if (cxx()) {
+            Stmt* ts = mk_stmt(StmtKind::Try, loc);
+            ts->body = inner;
+            ts->expr = rt_call("__ftl_omp_critical_exit_key", {int_lit(i64(k), ulong_type, loc)}, loc);
+            return block_of({enter, ts, exit}, loc);
+        }
+        return block_of({enter, inner, exit}, loc);
+    }
+    if (is_master) {
+        Stmt* inner = scoped_statement();
+        Stmt* ifs = mk_stmt(StmtKind::If, loc);
+        ifs->expr = bin(ExprKind::Eq, cmp_type(), rt_call("__ftl_omp_thread_num", {}, loc), int_lit(0, int_type, loc));
+        ifs->body = inner;
+        return ifs;
+    }
+    if (is_single) {
+        Stmt* inner = scoped_statement();
+        Stmt* ifs = mk_stmt(StmtKind::If, loc);
+        ifs->expr = bin(ExprKind::Ne, cmp_type(), rt_call("__ftl_omp_single_enter", {}, loc), int_lit(0, int_type, loc));
+        ifs->body = inner;
+        return block_of({ifs, expr_stmt(rt_call("__ftl_omp_barrier", {}, loc), loc)}, loc);
+    }
+    if (!is_parallel) return scoped_statement();
+
+    // Common setup for #pragma omp parallel and #pragma omp parallel for
+    auto make_nth = [&]() -> Expr* {
+        Expr* nth = num_threads_expr ? cast(num_threads_expr, int_type, true) : int_lit(0, int_type, loc);
+        if (if_expr) {
+            Expr* c = mk(ExprKind::Cond, int_type, loc);
+            c->a = condition(if_expr);
+            c->b = nth;
+            c->c = int_lit(1, int_type, loc);
+            nth = c;
+        }
+        return nth;
+    };
+
+    // Look up outer vars for private / firstprivate / reduction BEFORE entering outlined fn
+    struct OuterBind {
+        u32 sym;
+        Var* outer;
+        Type* ty;
+        Tok op;
+        StringView op_w;
+    };
+    Vec<OuterBind> priv_binds, firstpriv_binds, red_binds;
+    for (u32 s : priv_syms) {
+        if (const Entry* e = lookup(s); e && e->kind == EntryKind::Var) {
+            Var* ov = static_cast<Var*>(e->p);
+            priv_binds.push_back({s, ov, Types::unqual(unref(ov->ty)), Tok::Plus, {}});
+        }
+    }
+    for (u32 s : firstpriv_syms) {
+        if (const Entry* e = lookup(s); e && e->kind == EntryKind::Var) {
+            Var* ov = static_cast<Var*>(e->p);
+            firstpriv_binds.push_back({s, ov, Types::unqual(unref(ov->ty)), Tok::Plus, {}});
+        }
+    }
+    for (const OmpRed& r : reductions) {
+        if (const Entry* e = lookup(r.sym); e && e->kind == EntryKind::Var) {
+            Var* ov = static_cast<Var*>(e->p);
+            red_binds.push_back({r.sym, ov, Types::unqual(unref(ov->ty)), r.op, r.op_word});
+        }
+    }
+
+    // For parallel for: parse canonical loop header(s) in outer scope
+    struct LoopSpec {
+        u32 sym = 0;
+        Type* ty = nullptr;
+        Expr* init_e = nullptr;
+        Expr* end_e = nullptr;
+        Expr* step_e = nullptr;
+        Tok cmp = Tok::Lt;
+        Var* init_v = nullptr;
+        Var* step_v = nullptr;
+        Var* count_v = nullptr;
+    };
+    Vec<LoopSpec> loops;
+    usize for_start = pos_;
+    if (is_for) {
+        bool ok = true;
+        for (int d = 0; d < collapse_n && ok; ++d) {
+            if (!accept(Tok::KwFor) || !accept(Tok::LParen)) { ok = false; break; }
+            LoopSpec ls;
+            if (starts_decl()) {
+                DeclSpec ds = decl_spec();
+                u32 nm = 0;
+                Type* ty = declarator(ds, &nm, nullptr);
+                if (!nm || !accept(Tok::Assign)) { ok = false; break; }
+                ls.sym = nm;
+                ls.init_e = assignment();
+                ls.ty = (ds.is_auto || !ty) ? Types::unqual(unref(ls.init_e->ty)) : Types::unqual(ty);
+                if (!accept(Tok::Semi)) { ok = false; break; }
+            } else if (is(Tok::Ident) && peek(1).kind == Tok::Assign) {
+                ls.sym = peek().sym;
+                const Entry* e = lookup(ls.sym);
+                if (!e || e->kind != EntryKind::Var) { ok = false; break; }
+                ls.ty = Types::unqual(unref(static_cast<Var*>(e->p)->ty));
+                pos_ += 2;
+                ls.init_e = assignment();
+                if (!accept(Tok::Semi)) { ok = false; break; }
+            } else {
+                ok = false; break;
+            }
+            if (!ls.ty || !ls.ty->is_integer()) { ok = false; break; }
+            // Condition: iv <cmp> end_e
+            if (!is(Tok::Ident) || peek().sym != ls.sym) { ok = false; break; }
+            next();
+            Tok ck = peek().kind;
+            if (ck != Tok::Lt && ck != Tok::Le && ck != Tok::Gt && ck != Tok::Ge && ck != Tok::Ne) { ok = false; break; }
+            ls.cmp = ck;
+            next();
+            ls.end_e = assignment();
+            if (!accept(Tok::Semi)) { ok = false; break; }
+            // Step: ++iv | iv++ | --iv | iv-- | iv += e | iv -= e | iv = iv +/- e
+            if (accept(Tok::PlusPlus) && is(Tok::Ident) && peek().sym == ls.sym) {
+                next();
+                ls.step_e = int_lit(1, llong_type, loc);
+            } else if (accept(Tok::MinusMinus) && is(Tok::Ident) && peek().sym == ls.sym) {
+                next();
+                ls.step_e = int_lit(-1, llong_type, loc);
+            } else if (is(Tok::Ident) && peek().sym == ls.sym) {
+                next();
+                if (accept(Tok::PlusPlus)) ls.step_e = int_lit(1, llong_type, loc);
+                else if (accept(Tok::MinusMinus)) ls.step_e = int_lit(-1, llong_type, loc);
+                else if (accept(Tok::PlusEq)) ls.step_e = cast(assignment(), llong_type, true);
+                else if (accept(Tok::MinusEq)) ls.step_e = un(ExprKind::Neg, llong_type, cast(assignment(), llong_type, true));
+                else if (accept(Tok::Assign)) {
+                    if (is(Tok::Ident) && peek().sym == ls.sym && (peek(1).kind == Tok::Plus || peek(1).kind == Tok::Minus)) {
+                        Tok op = peek(1).kind;
+                        pos_ += 2;
+                        Expr* se = cast(assignment(), llong_type, true);
+                        ls.step_e = op == Tok::Plus ? se : un(ExprKind::Neg, llong_type, se);
+                    } else { ok = false; break; }
+                } else { ok = false; break; }
+            } else {
+                ok = false; break;
+            }
+            if (!accept(Tok::RParen)) { ok = false; break; }
+            loops.push_back(ls);
+        }
+        if (!ok || loops.empty()) {
+            pos_ = for_start;
+            return scoped_statement();
+        }
+    }
+
+    // Build outer pre-dispatch statements (trip count calculation for parallel for)
+    Stmt* outer_blk = mk_stmt(StmtKind::Block, loc);
+    Var* total_v = nullptr;
+    if (is_for) {
+        for (usize d = 0; d < loops.size(); ++d) {
+            LoopSpec& ls = loops[d];
+            ls.init_v = new_temp(llong_type, loc);
+            outer_blk->list().push_back(expr_stmt(assign(var_ref(ls.init_v, loc), cast(ls.init_e, llong_type, true)), loc));
+
+            Var* end_v = new_temp(llong_type, loc);
+            outer_blk->list().push_back(expr_stmt(assign(var_ref(end_v, loc), cast(ls.end_e, llong_type, true)), loc));
+
+            ls.step_v = new_temp(llong_type, loc);
+            outer_blk->list().push_back(expr_stmt(assign(var_ref(ls.step_v, loc), ls.step_e), loc));
+
+            // Compute trip count N >= 0
+            ls.count_v = new_temp(llong_type, loc);
+            Expr* iv = var_ref(ls.init_v, loc);
+            Expr* ev = var_ref(end_v, loc);
+            Expr* sv = var_ref(ls.step_v, loc);
+            Expr* cnt_e = nullptr;
+            if (ls.cmp == Tok::Gt || ls.cmp == Tok::Ge) {
+                Expr* pos_s = un(ExprKind::Neg, llong_type, sv);
+                Expr* diff = bin(ExprKind::Sub, llong_type, iv, ev);
+                Expr* cond_e = bin(ls.cmp == Tok::Gt ? ExprKind::Gt : ExprKind::Ge, cmp_type(), iv, ev);
+                Expr* num = ls.cmp == Tok::Gt
+                    ? bin(ExprKind::Add, llong_type, diff, bin(ExprKind::Sub, llong_type, pos_s, int_lit(1, llong_type, loc)))
+                    : bin(ExprKind::Add, llong_type, diff, pos_s);
+                Expr* q = bin(ExprKind::Div, llong_type, num, pos_s);
+                cnt_e = mk(ExprKind::Cond, llong_type, loc);
+                cnt_e->a = cond_e, cnt_e->b = q, cnt_e->c = int_lit(0, llong_type, loc);
+            } else {
+                // <, <=, != (with positive step)
+                Expr* diff = bin(ExprKind::Sub, llong_type, ev, iv);
+                Expr* cond_e = bin(ls.cmp == Tok::Le ? ExprKind::Le : ExprKind::Lt, cmp_type(), iv, ev);
+                Expr* num = ls.cmp == Tok::Le
+                    ? bin(ExprKind::Add, llong_type, diff, sv)
+                    : bin(ExprKind::Add, llong_type, diff, bin(ExprKind::Sub, llong_type, sv, int_lit(1, llong_type, loc)));
+                Expr* q = bin(ExprKind::Div, llong_type, num, sv);
+                cnt_e = mk(ExprKind::Cond, llong_type, loc);
+                cnt_e->a = cond_e, cnt_e->b = q, cnt_e->c = int_lit(0, llong_type, loc);
+            }
+            outer_blk->list().push_back(expr_stmt(assign(var_ref(ls.count_v, loc), cnt_e), loc));
+        }
+        total_v = loops[0].count_v;
+        if (loops.size() == 2) {
+            total_v = new_temp(llong_type, loc);
+            outer_blk->list().push_back(expr_stmt(
+                assign(var_ref(total_v, loc), bin(ExprKind::Mul, llong_type, var_ref(loops[0].count_v, loc), var_ref(loops[1].count_v, loc))),
+                loc));
+        }
+    }
+
+    // Create closure struct & outlined static function: void fn(long long __b, long long __e, int __tid, void* __raw_ctx)
+    LambdaCtx* L = arena().make<LambdaCtx>();
+    L->default_ref = true;
+    Type* st = arena().make<Type>();
+    st->kind = TypeKind::Struct;
+    st->sd = arena().make<StructDef>();
+    st->sd->name = interner().intern("__omp" + std::to_string(lambda_counter_++));
+    st->sd->is_closure = true;
+    st->sd->closure_of = fn_;
+    st->sd->ns = cur_ns_;
+    if (tu_main_lines_ && !in_runtime()) st->sd->def_pos = u32(pos_), st->sd->def_unit = u32(tu_count_);
+    L->cls = st;
+
+    Var* p_b = new_var(interner().intern("__omp_b"), llong_type);
+    Var* p_e = new_var(interner().intern("__omp_e"), llong_type);
+    Var* p_tid = new_var(interner().intern("__omp_tid"), int_type);
+    Var* p_ctx = new_var(interner().intern("__omp_ctx"), ptr(void_type));
+    Vec<Var*> params = {p_b, p_e, p_tid, p_ctx};
+    Type* fty = func(void_type, {llong_type, llong_type, int_type, ptr(void_type)}, false);
+    Func* ofn = make_method(st, S_operator_call, fty, params, true);
+    ofn->attrs |= FnAttr::Internal;
+    ofn->mutable_lambda = true;
+    if (fn_) ofn->attrs |= fn_->attrs & (FnAttr::Avx512 | FnAttr::NoPopcnt | FnAttr::RaisesIsa);
+    if (fn_ && !prog_.fn_isa.empty())
+        if (auto it = prog_.fn_isa.find(fn_); it != prog_.fn_isa.end()) prog_.fn_isa[ofn] |= it->second;
+    L->fn = ofn;
+
+    SavedState sv = save();
+    fn_ = ofn;
+    if (!ofn->used_from) ofn->used_from = sv.fn_;
+    ofn->params = params;
+    ofn->locals.clear();
+    push_scope();
+    declare_params(ofn, params, nullptr);
+    usize omp_body_n = outer_bodies_.size();
+    outer_bodies_.push_back({nrvo_var_, exchange(nrvo_flag_, nullptr), std::move(nrvo_stmts_),
+                             std::move(break_depth_), std::move(cont_depth_), std::move(switches_),
+                             std::move(body_labels_), std::move(body_label_uses_), label_fn_, exc_boundary_,
+                             fn_depth_, nrvo_ok_, member_fn_depth_, member_fn_class_});
+    label_fn_ = ofn;
+    fn_depth_ = depth();
+    exc_boundary_ = live_.size();
+    nrvo_var_ = nullptr;
+    nrvo_ok_ = true;
+
+    Stmt* fn_blk = mk_stmt(StmtKind::Block, loc);
+    // Unpack closure pointer: __ompN* __self = (__ompN*)__omp_ctx;
+    Var* self_v = add_local(sym_closure_, ptr(st), loc);
+    fn_blk->list().push_back(expr_stmt(assign(var_ref(self_v, loc), cast(var_ref(p_ctx, loc), ptr(st), true)), loc));
+    L->self = self_v;
+
+    usize enclosing = lambdas_.size();
+    lambdas_.push_back(L);
+
+    auto is_loop_sym = [&](u32 s) {
+        for (const LoopSpec& ls : loops) if (ls.sym == s) return true;
+        return false;
+    };
+
+    // Declare private, firstprivate, and reduction locals
+    for (const OuterBind& pb : priv_binds) {
+        if (is_loop_sym(pb.sym)) continue;
+        Var* pv = add_local(pb.sym, pb.ty, loc);
+        Stmt* pd = mk_stmt(StmtKind::Decl, loc);
+        pd->var = pv;
+        fn_blk->list().push_back(pd);
+    }
+    for (const OuterBind& fb : firstpriv_binds) {
+        if (is_loop_sym(fb.sym)) continue;
+        Expr* src_e = fb.outer->global ? var_ref(fb.outer, loc) : captured_ref(fb.outer, lambdas_.size() - 1, loc);
+        Var* fv = add_local(fb.sym, fb.ty, loc);
+        fn_blk->list().push_back(expr_stmt(assign(var_ref(fv, loc), src_e), loc));
+    }
+    Vec<Pair<OuterBind, Var*>> red_locals;
+    for (const OuterBind& rb : red_binds) {
+        // Ensure outer var is captured before shadowing it
+        if (!rb.outer->global) captured_ref(rb.outer, lambdas_.size() - 1, loc);
+        Var* rv = add_local(rb.sym, rb.ty, loc);
+        Expr* id_e = (rb.op == Tok::Star || rb.op == Tok::AmpAmp) ? cast(int_lit(1, int_type, loc), rb.ty, true)
+                   : (rb.op == Tok::Amp) ? cast(int_lit(-1, llong_type, loc), rb.ty, true)
+                   : cast(int_lit(0, int_type, loc), rb.ty, true);
+        fn_blk->list().push_back(expr_stmt(assign(var_ref(rv, loc), id_e), loc));
+        red_locals.push_back({rb, rv});
+    }
+
+    if (is_for) {
+        // Capture loop bounds into closure
+        Vec<Expr*> cap_init, cap_step, cap_cnt;
+        for (const LoopSpec& ls : loops) {
+            cap_init.push_back(captured_ref(ls.init_v, lambdas_.size() - 1, loc));
+            cap_step.push_back(captured_ref(ls.step_v, lambdas_.size() - 1, loc));
+            cap_cnt.push_back(captured_ref(ls.count_v, lambdas_.size() - 1, loc));
+        }
+        push_scope();
+        Var* idx = add_local(interner().intern("__omp_idx"), llong_type, loc);
+
+        Stmt* for_s = mk_stmt(StmtKind::For, loc);
+        for_s->init = expr_stmt(assign(var_ref(idx, loc), var_ref(p_b, loc)), loc);
+        for_s->expr = bin(ExprKind::Lt, cmp_type(), var_ref(idx, loc), var_ref(p_e, loc));
+        for_s->step = assign(var_ref(idx, loc), bin(ExprKind::Add, llong_type, var_ref(idx, loc), int_lit(1, llong_type, loc)));
+
+        Stmt* iter_blk = mk_stmt(StmtKind::Block, loc);
+        push_scope();
+        if (loops.size() == 1) {
+            Var* iv = add_local(loops[0].sym, loops[0].ty, loc);
+            Expr* val = cast(bin(ExprKind::Add, llong_type, cap_init[0],
+                                 bin(ExprKind::Mul, llong_type, var_ref(idx, loc), cap_step[0])),
+                             loops[0].ty, true);
+            iter_blk->list().push_back(expr_stmt(assign(var_ref(iv, loc), val), loc));
+        } else {
+            Expr* i0 = bin(ExprKind::Div, llong_type, var_ref(idx, loc), cap_cnt[1]);
+            Expr* i1 = bin(ExprKind::Rem, llong_type, var_ref(idx, loc), cap_cnt[1]);
+            Var* iv0 = add_local(loops[0].sym, loops[0].ty, loc);
+            Expr* v0 = cast(bin(ExprKind::Add, llong_type, cap_init[0], bin(ExprKind::Mul, llong_type, i0, cap_step[0])),
+                            loops[0].ty, true);
+            iter_blk->list().push_back(expr_stmt(assign(var_ref(iv0, loc), v0), loc));
+            Var* iv1 = add_local(loops[1].sym, loops[1].ty, loc);
+            Expr* v1 = cast(bin(ExprKind::Add, llong_type, cap_init[1], bin(ExprKind::Mul, llong_type, i1, cap_step[1])),
+                            loops[1].ty, true);
+            iter_blk->list().push_back(expr_stmt(assign(var_ref(iv1, loc), v1), loc));
+        }
+        break_depth_.push_back(depth());
+        cont_depth_.push_back(depth());
+        iter_blk->list().push_back(scoped_statement());
+        break_depth_.pop_back();
+        cont_depth_.pop_back();
+        emit_destroys(depth() - 1, true, iter_blk->list());
+        pop_scope();
+        for_s->body = iter_blk;
+        fn_blk->list().push_back(for_s);
+        pop_scope();
+    } else {
+        fn_blk->list().push_back(scoped_statement());
+    }
+
+    // Reduction merge under critical lock
+    if (!red_locals.empty()) {
+        u64 rk = 0x517cc1b727220a95ULL ^ u64(pos_);
+        fn_blk->list().push_back(expr_stmt(rt_call("__ftl_omp_critical_enter_key", {int_lit(i64(rk), ulong_type, loc)}, loc), loc));
+        for (auto& [rb, rv] : red_locals) {
+            Expr* dst = rb.outer->global ? var_ref(rb.outer, loc) : captured_ref(rb.outer, lambdas_.size() - 1, loc);
+            Expr* val = var_ref(rv, loc);
+            ExprKind ek = rb.op == Tok::Star ? ExprKind::Mul : rb.op == Tok::Amp ? ExprKind::BitAnd
+                        : rb.op == Tok::Pipe ? ExprKind::BitOr : rb.op == Tok::Caret ? ExprKind::BitXor
+                        : rb.op == Tok::AmpAmp ? ExprKind::LogAnd : rb.op == Tok::PipePipe ? ExprKind::LogOr
+                        : ExprKind::Add;
+            Expr* comb = nullptr;
+            if (rb.op_w == "min" || rb.op_w == "max") {
+                Expr* c = mk(ExprKind::Cond, rb.ty, loc);
+                c->a = bin(rb.op_w == "min" ? ExprKind::Lt : ExprKind::Gt, cmp_type(), val, dst);
+                c->b = val, c->c = dst;
+                comb = c;
+            } else {
+                comb = bin(ek, rb.ty, dst, val);
+            }
+            fn_blk->list().push_back(expr_stmt(assign(dst, comb), loc));
+        }
+        fn_blk->list().push_back(expr_stmt(rt_call("__ftl_omp_critical_exit_key", {int_lit(i64(rk), ulong_type, loc)}, loc), loc));
+    }
+
+    emit_destroys(depth() - 1, true, fn_blk->list());
+    if (lambdas_.size() > enclosing) lambdas_.resize(enclosing);
+    ofn->body = fn_blk;
+    leave_bodies(omp_body_n);
+    pop_scope();
+    usize end_pos = pos_;
+    restore(sv);
+    pos_ = end_pos;
+    close_closure(L);
+    if (st->size == 0) st->size = 1, st->align = 1;
+
+    // Materialize closure struct & initialize captures in outer function
+    Var* ctmp = prvalue_temp(st, loc);
+    for (auto& c : L->caps) {
+        const Field& fd = st->sd->fields[c.field];
+        Expr* m = member(var_ref(ctmp, loc), fd);
+        outer_blk->list().push_back(expr_stmt(capture_init(m, c.init, c.by_ref, loc), loc));
+    }
+    Expr* fn_ref = mk(ExprKind::FuncRef, ofn->ty, loc);
+    fn_ref->fn = ofn;
+    Expr* ctx_ptr = cast(addr_of(var_ref(ctmp, loc)), ptr(void_type), true);
+    Expr* nth_e = make_nth();
+    if (is_for) {
+        Expr* ch_e = chunk_expr ? cast(chunk_expr, llong_type, true) : int_lit(1, llong_type, loc);
+        outer_blk->list().push_back(expr_stmt(
+            rt_call(is_dynamic ? "__ftl_omp_for_dynamic" : "__ftl_omp_for_static",
+                    {var_ref(total_v, loc), ch_e, nth_e, fn_ref, ctx_ptr}, loc),
+            loc));
+    } else {
+        outer_blk->list().push_back(expr_stmt(rt_call("__ftl_omp_parallel", {nth_e, fn_ref, ctx_ptr}, loc), loc));
+    }
+    return outer_blk;
+}
+
 Stmt* Parser::statement_inner() {
     const Token& t = peek();
     SrcLoc loc = t.loc();
@@ -3763,6 +4292,7 @@ Stmt* Parser::statement_inner() {
         }
     };
     switch (t.kind) {
+        case Tok::PragmaOmp: return omp_stmt(loc);
         case Tok::LBrace: return block();
         case Tok::Semi: next(); return mk_stmt(StmtKind::Empty, loc);
         case Tok::KwIf: {

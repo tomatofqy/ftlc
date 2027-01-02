@@ -33,6 +33,7 @@ enum class Tok : u8 {
 #undef X
     EmbedLit,
     PluginLit,
+    PragmaOmp,
     Count
 };
 
@@ -350,20 +351,21 @@ void init_keywords();
 void put_utf8(String& out, u32 cp);
 u32 decode_utf8(const char*& p, const char* end);
 struct LexOptions {
-    bool cxx = false;
-    bool strict_std = false;
-    bool optimize = false;
-    bool optimize_size = false;
-    bool cxx26 = false;
-    bool hardened = false;
-    bool spellings = false;
-    bool plugin_trace = false;
     const Vec<u8>* unit_langs = nullptr;
     Vec<Pair<const char*, const char*>> c_ranges;
     const Vec<LineMapEntry>* line_map = nullptr;
     struct ProgramFiles* files = nullptr;
     StringView defer_macros;
     u32 defer_line = 0;
+    bool cxx = false;
+    bool strict_std = false;
+    bool optimize = false;
+    bool optimize_size = false;
+    bool cxx26 = false;
+    bool openmp = false;
+    bool hardened = false;
+    bool spellings = false;
+    bool plugin_trace = false;
     u8 contracts = 0;
 };
 extern LexOptions lex_options;

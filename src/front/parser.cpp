@@ -227,10 +227,13 @@ Program Parser::run() {
     }
     for (const char* n : {"program_invocation_name", "program_invocation_short_name"})
         if (const Entry* e = lookup(interner().intern(n)); e && e->kind == EntryKind::Var
-            && static_cast<Var*>(e->p)->referenced && prog_.main) {
+            && static_cast<Var*>(e->p)->referenced && (prog_.main || parse_setup.ir_unit_mode)) {
             if (Func* f = runtime_func("__ftl_progname_init")) {
+                SrcLoc ploc = prog_.main ? prog_.main->loc : SrcLoc{};
                 Override in_init(fn_, global_init_func());
-                global_init_->body->list().push_back(expr_stmt(call(f, {}, prog_.main->loc), prog_.main->loc));
+                usize at = global_init_->body->list().size();
+                global_init_->body->list().push_back(expr_stmt(call(f, {}, ploc), ploc));
+                init_prio_code_.push_back({0, at, at + 1});
             }
             break;
         }
@@ -252,7 +255,8 @@ Program Parser::run() {
         else if (Func* ax = runtime_func("atexit"))
             global_init_->body->list().push_back(expr_stmt(call(ax, {func_address(f, f->loc)}, f->loc), f->loc)),
                 dtor_regs.push_back(global_init_->body->list().back());
-        if (prio <= 65535 && global_init_->body->list().size() > at) init_prio_code_.push_back({prio, at, at + 1});
+        if ((prio <= 65535 || !dtor) && global_init_->body->list().size() > at)
+            init_prio_code_.push_back({prio, at, at + 1});
     }
     if (!init_prio_code_.empty()) {
         std::ranges::stable_sort(init_prio_code_, {}, &PrioCode::prio);
@@ -447,9 +451,9 @@ void Parser::build_ir_link_data() {
         if (f == global_init_ || f == tls_lazy_ || f == statics_main_ || f->fp_thunk) return true;
         if (f->attrs & FnAttr::Internal) return true;
         if (f->cls && (f->cls->sd->local_class || ns_is_internal(f->cls->sd->ns))) return true;
-        if (ns_is_internal(f->ns)) return true;
+        if (!f->extern_c && ns_is_internal(f->ns)) return true;
         StringView nm = interner().name(f->name);
-        if (sym_is_tu_local(nm)) return true;
+        if (!f->extern_c && sym_is_tu_local(nm)) return true;
         if (!f->user_def && !f->loc.line && !f->cls && f->body && !f->runtime && !helper_set.contains(f)) return true;
         return false;
     };
@@ -675,8 +679,15 @@ void Parser::build_ir_link_data() {
     for (const Var* g : prog_.globals) {
         if (!g) continue;
         StringView gn = interner().name(g->name);
+        auto ty_no_linkage = [&](Type* t) -> bool {
+            while (t && (t->kind == TypeKind::Array || t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref))
+                t = t->base;
+            if (!t || !t->is_struct() || !t->sd) return false;
+            StringView sn = interner().name(t->sd->name);
+            return sn.starts_with("__anon_struct") || sn.starts_with("__lambda") || t->sd->local_class;
+        };
         if (auto git = d.global_info.find(g); git != d.global_info.end() && git->second.kind != 4
-            && sym_is_tu_local(git->second.link_sym)) {
+            && (sym_is_tu_local(git->second.link_sym) || ty_no_linkage(g->ty))) {
             git->second.link_sym = "";
             git->second.kind = 4;
         }
@@ -685,6 +696,7 @@ void Parser::build_ir_link_data() {
                 || gn == "__ftl_exc_hobj" || gn == "__ftl_exc_htype" || gn == "__ftl_exc_parked"
                 || gn == "__ftl_vb_sub"
                 || gn == "errno" || gn == "stdin" || gn == "stdout" || gn == "stderr"
+                || gn == "program_invocation_name" || gn == "program_invocation_short_name"
                 || gn.starts_with("__ftl_typeid<") || gn.starts_with("__start_") || gn.starts_with("__stop_")) {
                 note_global_link(g, String(gn), (gn.starts_with("__start_") || gn.starts_with("__stop_")) ? 5 : 2);
             } else {
@@ -974,8 +986,15 @@ void Parser::build_ir_link_data() {
     // Classify any globals materialized during steps 5-6 (lazy virtual overrides, exc dtors, callables).
     for (const Var* g : prog_.globals) {
         if (!g) continue;
+        auto ty_no_linkage = [&](Type* t) -> bool {
+            while (t && (t->kind == TypeKind::Array || t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref))
+                t = t->base;
+            if (!t || !t->is_struct() || !t->sd) return false;
+            StringView sn = interner().name(t->sd->name);
+            return sn.starts_with("__anon_struct") || sn.starts_with("__lambda") || t->sd->local_class;
+        };
         if (auto git = d.global_info.find(g); git != d.global_info.end() && git->second.kind != 4
-            && sym_is_tu_local(git->second.link_sym)) {
+            && (sym_is_tu_local(git->second.link_sym) || ty_no_linkage(g->ty))) {
             git->second.link_sym = "";
             git->second.kind = 4;
         }
@@ -985,6 +1004,7 @@ void Parser::build_ir_link_data() {
                 || gn == "__ftl_exc_hobj" || gn == "__ftl_exc_htype" || gn == "__ftl_exc_parked"
                 || gn == "__ftl_vb_sub"
                 || gn == "errno" || gn == "stdin" || gn == "stdout" || gn == "stderr"
+                || gn == "program_invocation_name" || gn == "program_invocation_short_name"
                 || gn.starts_with("__ftl_typeid<") || gn.starts_with("__start_") || gn.starts_with("__stop_")) {
                 note_global_link(g, String(gn), (gn.starts_with("__start_") || gn.starts_with("__stop_")) ? 5 : 2);
             } else {
@@ -992,6 +1012,42 @@ void Parser::build_ir_link_data() {
             }
         }
         if (auto sit = sec_of.find(g); sit != sec_of.end()) d.global_info[g].section_name = sit->second;
+    }
+
+    // 3b. Guard dynamic initializers of Comdat globals (inline vars, static class template members,
+    // variable templates) so each Comdat global is constructed & registered for atexit once across all TUs.
+    if (global_init_ && global_init_->body && !init_stmt_var_.empty()) {
+        Vec<Stmt*>& list = global_init_->body->list();
+        Vec<Stmt*> out;
+        out.reserve(list.size());
+        for (usize i = 0; i < list.size(); ) {
+            auto sit = init_stmt_var_.find(list[i]);
+            Var* g = sit != init_stmt_var_.end() ? sit->second : nullptr;
+            auto git = (g && !g->tls) ? d.global_info.find(g) : d.global_info.end();
+            if (git != d.global_info.end() && git->second.kind == 2 && !git->second.link_sym.empty()) {
+                usize j = i + 1;
+                while (j < list.size()) {
+                    auto sj = init_stmt_var_.find(list[j]);
+                    if (sj == init_stmt_var_.end() || sj->second != g) break;
+                    ++j;
+                }
+                String gname = git->second.link_sym + ".init_guard";
+                Var* guard = new_global(gname, long_type);
+                note_global_link(guard, gname, 2);
+                SrcLoc gloc = list[i]->loc;
+                Stmt* blk = mk_stmt(StmtKind::Block, gloc);
+                blk->list().push_back(expr_stmt(assign(var_ref(guard, gloc), int_lit(1, long_type, gloc)), gloc));
+                for (usize k = i; k < j; ++k) blk->list().push_back(list[k]);
+                Stmt* chk = mk_stmt(StmtKind::If, gloc);
+                chk->expr = bin(ExprKind::Eq, int_type, var_ref(guard, gloc), int_lit(0, long_type, gloc));
+                chk->body = blk;
+                out.push_back(chk);
+                i = j;
+            } else {
+                out.push_back(list[i++]);
+            }
+        }
+        list = std::move(out);
     }
 
     // Classify any functions materialized during steps 5-6 (lazy virtual overrides, exc dtors, callables).
@@ -1011,6 +1067,7 @@ void Parser::build_ir_link_data() {
             fi.kind = 4;
         } else {
             fi.link_sym = fn_link_sym(f);
+            fi.is_extern_c = !cxx() || f->extern_c || f->c_linkage != 0;
             if (sym_is_tu_local(fi.link_sym)) {
                 fi.link_sym = "";
                 fi.kind = 4;

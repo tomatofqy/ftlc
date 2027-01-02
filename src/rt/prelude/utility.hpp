@@ -333,35 +333,46 @@ struct pair {
   using __ftl_member_swap = void;
   A first;
   B second;
+  pair(const pair&) = default;
+  pair(pair&&) = default;
+  pair& operator=(const pair&) = default;
+  pair& operator=(pair&&) = default;
   explicit(!(__ftl_tup_impdef<A> && __ftl_tup_impdef<B>)) pair() noexcept(is_nothrow_default_constructible_v<A> && is_nothrow_default_constructible_v<B>)
     requires(is_default_constructible_v<A> && is_default_constructible_v<B>) : first(), second() {}
   explicit(!is_convertible_v<const A&, A> || !is_convertible_v<const B&, B>) pair(const A& a, const B& b)
+    noexcept(is_nothrow_copy_constructible_v<A> && is_nothrow_copy_constructible_v<B>)
     requires(is_copy_constructible_v<A> && is_copy_constructible_v<B>)
       : first(a), second(b) {}
   template <class U1 = A, class U2 = B>
     requires(is_constructible_v<A, U1&&> && is_constructible_v<B, U2&&>)
   explicit(!is_convertible_v<U1&&, A> || !is_convertible_v<U2&&, B>) pair(U1&& a, U2&& b)
+    noexcept(is_nothrow_constructible_v<A, U1&&> && is_nothrow_constructible_v<B, U2&&>)
       : first(static_cast<U1&&>(a)), second(static_cast<U2&&>(b)) {}
   template <class U1, class U2>
     requires(is_constructible_v<A, const U1&> && is_constructible_v<B, const U2&>)
   explicit(!is_convertible_v<const U1&, A> || !is_convertible_v<const U2&, B>) pair(const pair<U1, U2>& p)
+    noexcept(is_nothrow_constructible_v<A, const U1&> && is_nothrow_constructible_v<B, const U2&>)
       : first(p.first), second(p.second) {}
   template <class U1, class U2>
     requires(is_constructible_v<A, U1&&> && is_constructible_v<B, U2&&>)
   explicit(!is_convertible_v<U1&&, A> || !is_convertible_v<U2&&, B>) pair(pair<U1, U2>&& p)
+    noexcept(is_nothrow_constructible_v<A, U1&&> && is_nothrow_constructible_v<B, U2&&>)
       : first(static_cast<U1&&>(p.first)), second(static_cast<U2&&>(p.second)) {}
   template <class U1, class U2>
     requires(is_constructible_v<A, U1&> && is_constructible_v<B, U2&>)
   explicit(!is_convertible_v<U1&, A> || !is_convertible_v<U2&, B>) pair(pair<U1, U2>& p)
+    noexcept(is_nothrow_constructible_v<A, U1&> && is_nothrow_constructible_v<B, U2&>)
       : first(p.first), second(p.second) {}
   template <class U1, class U2>
     requires(is_constructible_v<A, const U1&&> && is_constructible_v<B, const U2&&>)
   explicit(!is_convertible_v<const U1&&, A> || !is_convertible_v<const U2&&, B>) pair(const pair<U1, U2>&& p)
+    noexcept(is_nothrow_constructible_v<A, const U1&&> && is_nothrow_constructible_v<B, const U2&&>)
       : first(static_cast<const U1&&>(p.first)), second(static_cast<const U2&&>(p.second)) {}
   template <class P>
     requires(__ftl_tup2<remove_cvref_t<P>> && is_constructible_v<A, __ftl_pl_elem<P, 0>> && is_constructible_v<B, __ftl_pl_elem<P, 1>>)
   explicit(__ftl_pl_explicit<A, B, P>)
-  pair(P&& p) : first(__builtin_ftl_field<0>(static_cast<P&&>(p))), second(__builtin_ftl_field<1>(static_cast<P&&>(p))) {}
+  pair(P&& p) noexcept(is_nothrow_constructible_v<A, __ftl_pl_elem<P, 0>> && is_nothrow_constructible_v<B, __ftl_pl_elem<P, 1>>)
+      : first(__builtin_ftl_field<0>(static_cast<P&&>(p))), second(__builtin_ftl_field<1>(static_cast<P&&>(p))) {}
   template <class U1, class U2> requires(is_assignable_v<A&, const U1&> && is_assignable_v<B&, const U2&>)
   pair& operator=(const pair<U1, U2>& p) {
     first = p.first;

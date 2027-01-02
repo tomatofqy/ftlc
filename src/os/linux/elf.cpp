@@ -782,6 +782,35 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
     const u32 sym_bss = add_sec_sym(ShBss);
     const u32 sym_tdata = add_sec_sym(ShTdata);
     const u32 sym_tbss = add_sec_sym(ShTbss);
+
+    // Optional DWARF debug sections & local section/function symbols (emitted before first_global).
+    Vec<Pair<const char*, String>> dwarf;
+    Vec<DwarfReloc> drelocs;
+    u16 sh_dbg_info = 0, sh_dbg_abbrev = 0, sh_dbg_line = 0, sh_dbg_frame = 0;
+    u32 sym_dbg_abbrev = 0, sym_dbg_line = 0, sym_dbg_frame = 0;
+    if (img.debug) {
+        dwarf = dwarf_sections(img, 0, m, {}, &drelocs);
+        u16 next_sh = ShCount;
+        sh_dbg_info = next_sh++;
+        next_sh++; // .rela.debug_info
+        sh_dbg_abbrev = next_sh++;
+        sh_dbg_line = next_sh++;
+        next_sh++; // .rela.debug_line
+        if (dwarf.size() > 3) {
+            sh_dbg_frame = next_sh++;
+            next_sh++; // .rela.debug_frame
+        }
+        sym_dbg_abbrev = add_sec_sym(sh_dbg_abbrev);
+        sym_dbg_line = add_sec_sym(sh_dbg_line);
+        if (sh_dbg_frame) sym_dbg_frame = add_sec_sym(sh_dbg_frame);
+        for (const FuncDebug& fd : img.funcs) {
+            if (!fd.func || fd.end <= fd.entry) continue;
+            if (fd.func->external_export || fd.func->name == "main") continue;
+            String shown;
+            append_shown_name(shown, fd.func->name);
+            syms.push_back({add_str(shown), u8(0x02 /* STB_LOCAL | STT_FUNC */), 0, ShText, fd.entry, fd.end - fd.entry});
+        }
+    }
     auto sec_sym = [&](u16 sh) -> u32 {
         switch (sh) {
             case ShText: return sym_text;
@@ -873,7 +902,7 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
     constexpr u32 R_64 = 1, R_PC32 = 2, R_PLT32 = 4, R_GOTPCREL = 9, R_32S = 11, R_TLSGD = 19, R_TPOFF32 = 23;
 
     auto patch_text_i32 = [&](u32 at, i64 v) {
-        if (v != i32(v)) fatal("text offset exceeds 32 bits in ELF object");
+        if (v != i32(v)) fatal("text offset exceeds 32 bits in ELF object (text_size={}, at={}, disp={})", img.code_size, at, v);
         i32 d = i32(v);
         std::memcpy(text_ptr + at, &d, 4);
     };
@@ -1008,6 +1037,21 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
     u32 n_fini = shn(".fini_array"), n_rfini = shn(".rela.fini_array");
     u32 n_gnustack = shn(".note.GNU-stack");
     u32 n_sym = shn(".symtab"), n_str = shn(".strtab"), n_shstr = shn(".shstrtab");
+    u32 n_dinfo = 0, n_rdinfo = 0, n_dabbrev = 0, n_dline = 0, n_rdline = 0, n_dframe = 0, n_rdframe = 0;
+    Vec<ElfRela> rela_dinfo, rela_dline, rela_dframe;
+    if (!dwarf.empty()) {
+        n_dinfo = shn(".debug_info"), n_rdinfo = shn(".rela.debug_info");
+        n_dabbrev = shn(".debug_abbrev");
+        n_dline = shn(".debug_line"), n_rdline = shn(".rela.debug_line");
+        if (dwarf.size() > 3) n_dframe = shn(".debug_frame"), n_rdframe = shn(".rela.debug_frame");
+        constexpr u32 R_32_ABS = 10;
+        for (const DwarfReloc& dr : drelocs) {
+            Vec<ElfRela>& dst = dr.sec == 0 ? rela_dinfo : dr.sec == 1 ? rela_dline : rela_dframe;
+            u32 sym = dr.target == 0 ? sym_text : dr.target == 1 ? sym_dbg_line : dr.target == 2 ? sym_dbg_frame : sym_dbg_abbrev;
+            u32 rtype = dr.target == 0 ? R_64 : R_32_ABS;
+            push_rela(dst, dr.offset, sym, rtype, dr.addend);
+        }
+    }
 
     static const char zeros_buf[4096] = {};
     u8 ehdr[64] = {};
@@ -1059,11 +1103,24 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
     u64 off_sym = append_bytes(syms.data(), syms.size() * sizeof(ElfSym), 8);
     u64 off_str = append_bytes(strtab.data(), strtab.size(), 1);
     u64 off_shstr = append_bytes(shstr.data(), shstr.size(), 1);
+    u64 off_dinfo = 0, off_rdinfo = 0, off_dabbrev = 0, off_dline = 0, off_rdline = 0, off_dframe = 0, off_rdframe = 0;
+    if (!dwarf.empty()) {
+        off_dinfo = append_bytes(dwarf[0].second.data(), dwarf[0].second.size(), 1);
+        off_rdinfo = append_relas(rela_dinfo);
+        off_dabbrev = append_bytes(dwarf[1].second.data(), dwarf[1].second.size(), 1);
+        off_dline = append_bytes(dwarf[2].second.data(), dwarf[2].second.size(), 1);
+        off_rdline = append_relas(rela_dline);
+        if (dwarf.size() > 3) {
+            off_dframe = append_bytes(dwarf[3].second.data(), dwarf[3].second.size(), 8);
+            off_rdframe = append_relas(rela_dframe);
+        }
+    }
 
     align_out(8);
     u64 shoff = cur_off;
+    u16 total_sh = u16(ShCount + (dwarf.empty() ? 0 : (dwarf.size() > 3 ? 7 : 5)));
     Vec<u8> shdrs;
-    shdrs.reserve(ShCount * 64);
+    shdrs.reserve(usize(total_sh) * 64);
     auto put_sh = [&](u32 name, u32 type, u64 flags, u64 addr, u64 off, u64 size, u32 link, u32 info, u64 align,
                       u64 entsize) {
         auto w = [&](auto v) {
@@ -1094,6 +1151,17 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
     put_sh(n_sym, 2 /* SYMTAB */, 0, 0, off_sym, syms.size() * 24, ShStrtab, first_global, 8, 24);
     put_sh(n_str, 3 /* STRTAB */, 0, 0, off_str, strtab.size(), 0, 0, 1, 0);
     put_sh(n_shstr, 3 /* STRTAB */, 0, 0, off_shstr, shstr.size(), 0, 0, 1, 0);
+    if (!dwarf.empty()) {
+        put_sh(n_dinfo, 1, 0, 0, off_dinfo, dwarf[0].second.size(), 0, 0, 1, 0);
+        put_sh(n_rdinfo, 4, 0x40, 0, off_rdinfo, rela_dinfo.size() * 24, ShSymtab, sh_dbg_info, 8, 24);
+        put_sh(n_dabbrev, 1, 0, 0, off_dabbrev, dwarf[1].second.size(), 0, 0, 1, 0);
+        put_sh(n_dline, 1, 0, 0, off_dline, dwarf[2].second.size(), 0, 0, 1, 0);
+        put_sh(n_rdline, 4, 0x40, 0, off_rdline, rela_dline.size() * 24, ShSymtab, sh_dbg_line, 8, 24);
+        if (dwarf.size() > 3) {
+            put_sh(n_dframe, 1, 0, 0, off_dframe, dwarf[3].second.size(), 0, 0, 8, 0);
+            put_sh(n_rdframe, 4, 0x40, 0, off_rdframe, rela_dframe.size() * 24, ShSymtab, sh_dbg_frame, 8, 24);
+        }
+    }
     chunks.push_back(StringView(reinterpret_cast<const char*>(shdrs.data()), shdrs.size()));
 
     // Fill ELF64 header.
@@ -1101,7 +1169,7 @@ void write_elf_object(const char* path, LinkImage& img, IR::Module& m) {
     std::memcpy(ehdr, ident, 16);
     auto hdr = [&](usize at, auto... v) { ((std::memcpy(&ehdr[at], &v, sizeof v), at += sizeof v), ...); };
     hdr(16, u16{1 /* ET_REL */}, u16{arch_info.elf_machine}, u32{1}, u64{0}, u64{0}, shoff, u32{0});
-    hdr(52, u16{64}, u16{0}, u16{0}, u16{64}, u16{ShCount}, u16{ShShstrtab});
+    hdr(52, u16{64}, u16{0}, u16{0}, u16{64}, total_sh, u16{ShShstrtab});
 
     write_output_file(path, chunks, false);
 }

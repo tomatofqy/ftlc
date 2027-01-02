@@ -626,6 +626,7 @@ static Pair<u64, u8> lint_tok_value(const Token& x) {
         case Tok::PPNumber:
         case Tok::EmbedLit:
         case Tok::PluginLit:
+        case Tok::PragmaOmp:
         case Tok::LazyBody: return {x.str, 0};
         default: return {};
     }

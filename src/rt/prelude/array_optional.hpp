@@ -42,21 +42,21 @@ template <class C> struct __ftl_contig_iter {
   constexpr __ftl_contig_iter operator+(unsigned long n) const noexcept { return __ftl_contig_iter(p + n); }
   constexpr __ftl_contig_iter operator-(unsigned long n) const noexcept { return __ftl_contig_iter(p - n); }
   friend constexpr __ftl_contig_iter operator+(unsigned long n, __ftl_contig_iter i) noexcept { return __ftl_contig_iter(i.p + n); }
-  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>>)
+  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>> || is_base_of_v<__ftl_contig_iter, I> || is_base_of_v<__ftl_contig_iter<__ftl_flip>, I>)
   friend constexpr long operator-(I a, __ftl_contig_iter b) noexcept { return a.p - b.p; }
-  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>>)
+  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>> || is_base_of_v<__ftl_contig_iter, I> || is_base_of_v<__ftl_contig_iter<__ftl_flip>, I>)
   friend constexpr bool operator==(I a, __ftl_contig_iter b) noexcept { return a.p == b.p; }
-  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>>)
+  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>> || is_base_of_v<__ftl_contig_iter, I> || is_base_of_v<__ftl_contig_iter<__ftl_flip>, I>)
   friend constexpr bool operator!=(I a, __ftl_contig_iter b) noexcept { return a.p != b.p; }
-  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>>)
+  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>> || is_base_of_v<__ftl_contig_iter, I> || is_base_of_v<__ftl_contig_iter<__ftl_flip>, I>)
   friend constexpr bool operator<(I a, __ftl_contig_iter b) noexcept { return a.p < b.p; }
-  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>>)
+  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>> || is_base_of_v<__ftl_contig_iter, I> || is_base_of_v<__ftl_contig_iter<__ftl_flip>, I>)
   friend constexpr bool operator>(I a, __ftl_contig_iter b) noexcept { return a.p > b.p; }
-  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>>)
+  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>> || is_base_of_v<__ftl_contig_iter, I> || is_base_of_v<__ftl_contig_iter<__ftl_flip>, I>)
   friend constexpr bool operator<=(I a, __ftl_contig_iter b) noexcept { return a.p <= b.p; }
-  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>>)
+  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>> || is_base_of_v<__ftl_contig_iter, I> || is_base_of_v<__ftl_contig_iter<__ftl_flip>, I>)
   friend constexpr bool operator>=(I a, __ftl_contig_iter b) noexcept { return a.p >= b.p; }
-  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>>)
+  template <class I> requires(is_same_v<I, __ftl_contig_iter> || is_same_v<I, __ftl_contig_iter<__ftl_flip>> || is_base_of_v<__ftl_contig_iter, I> || is_base_of_v<__ftl_contig_iter<__ftl_flip>, I>)
   friend constexpr auto operator<=>(I a, __ftl_contig_iter b) noexcept { return a.p <=> b.p; }
 };
 template <class C> using __ftl_string_iter = __ftl_contig_iter<C>;

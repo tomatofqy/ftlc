@@ -263,6 +263,7 @@ struct Options {
     bool deps_only = false;
     Lang lang = Lang::ByExtension;
     bool cxx26 = false;
+    bool openmp = false;
     Ftl::FixMode fix = Ftl::FixMode::Off;
     enum class Tri : i8 { Default, Off, On };
     Tri contracts_on = Tri::Default;
@@ -1189,8 +1190,13 @@ Options parse_args(int argc, char** argv) {
                 pic_option = o.pic ? a : String();
             }
             if (a == "-fopenmp-simd" || a == "-fno-openmp-simd") continue;
+            if (a == "-fopenmp" || a.starts_with("-fopenmp=")) {
+                o.openmp = true;
+                continue;
+            }
+            if (a.starts_with("-fopenmp-version=")) continue;
             if (a == "-framework") option_error("'-framework': FTLC does not support Objective-C and Apple's frameworks yet");
-            if (a == "-fopenmp" || a == "-fopenacc" || a.starts_with("-fopenmp-"))
+            if (a == "-fopenacc" || a.starts_with("-fopenmp-"))
                 option_error("'%s': FTLC does not support OpenMP or OpenACC", a.c_str());
             if (!e)
                 option_error("'%s': not an option FTLC knows (FTLC accepts the -f options it implements and those that "
@@ -1211,7 +1217,8 @@ Options parse_args(int argc, char** argv) {
         else if ((a == "-pie" || a == "-static-pie") && !Ftl::target_os_macos)
             note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
         else if (a.starts_with("-g") || a == "-pipe" || a.starts_with("-pedantic") || a == "-m64" || a == "-rdynamic"
-                 || a == "-no-pie" || a.starts_with("-static")) {
+                 || a == "-no-pie" || a.starts_with("-static") || a.starts_with("--gcc-toolchain=")
+                 || a.starts_with("--sysroot=")) {
             if (a == "-static") static_flag = a;
             continue;
         }
@@ -2026,6 +2033,7 @@ struct Unit {
     Vec<Pair<String, String>> macro_prefix_map;
     Vec<String> headers;
     String defs, undefs;
+    StringView defs_view, undefs_view;
     String ir;
     StringView ir_view;
     Vec<String> unit_embed_dirs;
@@ -2040,11 +2048,14 @@ struct Unit {
     bool cxx = true;
     bool strict_std = false;
     bool cxx26 = false;
+    bool openmp = false;
     bool no_warnings = false;
     LinkFlags link;
     bool summarized = false;
     bool member = false;
     [[nodiscard]] StringView ir_blob() const { return ir_view.empty() ? StringView(ir) : ir_view; }
+    [[nodiscard]] StringView defs_blob() const { return defs_view.empty() ? StringView(defs) : defs_view; }
+    [[nodiscard]] StringView undefs_blob() const { return undefs_view.empty() ? StringView(undefs) : undefs_view; }
 };
 
 struct LinkFlagField {
@@ -2256,7 +2267,7 @@ Unit unit_from_source(const Options& opt, const char* path, const Vec<String>* d
     u.c_stdc_version = opt.c_stdc_version, u.c_before_c23 = opt.c_before_c23, u.gnu89_inline = opt.gnu89_inline;
     u.x87_long_double = i8(opt.x87_long_double), u.zmm = opt.zmm, u.macro_prefix_map = opt.macro_prefix_map;
     u.strict_std = opt.strict_std;
-    u.cxx26 = opt.cxx26, u.contracts = u.cxx ? opt.contracts : 0;
+    u.cxx26 = opt.cxx26, u.openmp = opt.openmp, u.contracts = u.cxx ? opt.contracts : 0;
     u.opt_level = opt.opt_level;
     u.isa = opt.isa;
     u.link = opt.link;
@@ -2319,8 +2330,9 @@ bool deserialize_unit(StringView in, Unit& u, bool ir_fast = false, bool defer_g
         in.remove_prefix(nl + 1 + n + 1);
         if (ir_fast) {
             if (key == "ir") { u.ir_view = val; continue; }
-            if (key == "header" || key == "source" || key == "incdir" || key == "predefs"
-                || key == "defs" || key == "undefs") continue;
+            if (key == "defs") { u.defs_view = val; u.summarized = true; continue; }
+            if (key == "undefs") { u.undefs_view = val; continue; }
+            if (key == "header" || key == "source" || key == "incdir" || key == "predefs") continue;
         }
         String v(val);
         if (key == "path") u.path = std::move(v);
@@ -2374,23 +2386,65 @@ bool deserialize_unit(StringView in, Unit& u, bool ir_fast = false, bool defer_g
 
 void link_summary(const Ftl::Program& prog, bool cxx, Unit& u) {
     auto add = [](String& to, StringView n) { to.append(n), to += '\n'; };
+    auto is_local_var_name = [](StringView n) -> bool {
+        if (n.empty() || n.starts_with("__ftl_") || n.ends_with(".guard") || n.ends_with(".init_guard")) return true;
+        if (usize dot = n.rfind('.'); dot != StringView::npos && dot + 1 < n.size()) {
+            bool digits = true;
+            for (usize i = dot + 1; i < n.size(); ++i)
+                if (n[i] < '0' || n[i] > '9') { digits = false; break; }
+            if (digits) return true;
+        }
+        return false;
+    };
     for (const Ftl::Func* f : prog.funcs) {
         if (f->runtime && !f->user_def && !f->referenced) continue;
         if (f->attrs & Ftl::FnAttr::Internal) continue;
+        if (prog.ir_link) {
+            if (auto it = prog.ir_link->func_info.find(f); it != prog.ir_link->func_info.end()) {
+                const auto& fi = it->second;
+                if (fi.kind == 4 || fi.kind == 7 || fi.is_tu_init || fi.is_tu_tls_fini) continue;
+            }
+        }
         bool def = f->body && (!f->runtime || f->user_def);
         bool library_use = !def && f->runtime && f->referenced && (!cxx || f->c_linkage || f->extern_c);
         if (!def && !library_use
             && (f->body || !(f->referenced || f->address_used || f->is_virtual) || (f->attrs & Ftl::FnAttr::Weak)))
             continue;
         StringView n = Ftl::interner().name(f->name);
+        if (n.starts_with("__ftl_") || n.ends_with(".dispatch")) continue;
         if (f->extern_c)
             if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
         String& names = def ? u.defs : u.undefs;
         if (!cxx || f->c_linkage || f->extern_c || n == "main") add(names, n);
         else add(names, Ftl::Types::signature(f));
     }
-    for (const Ftl::Var* g : prog.globals)
-        if (!g->weak_undef && (!g->undefined || g->referenced)) add(g->undefined ? u.undefs : u.defs, Ftl::interner().name(g->name));
+    for (const Ftl::Var* g : prog.globals) {
+        if (g->weak_undef || (g->undefined && !g->referenced) || g->own_name) continue;
+        StringView gn = Ftl::interner().name(g->name);
+        if (prog.ir_link) {
+            if (auto it = prog.ir_link->global_info.find(g); it != prog.ir_link->global_info.end()) {
+                if (it->second.kind == 4 || it->second.link_sym.empty()) continue;
+                gn = it->second.link_sym;
+            }
+        }
+        if (is_local_var_name(gn)) continue;
+        add(g->undefined ? u.undefs : u.defs, gn);
+    }
+    if (prog.ir_link) {
+        for (const auto& pc : prog.ir_link->poly_classes) {
+            if (!pc.has_objects) continue;
+            for (const auto& vo : pc.voverrides) {
+                const Ftl::Func* f = vo.target;
+                while (f && f->link) f = f->link;
+                if (!f || f->body || f->runtime || (f->attrs & (Ftl::FnAttr::Internal | Ftl::FnAttr::Weak))) continue;
+                StringView n = Ftl::interner().name(f->name);
+                if (f->extern_c)
+                    if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
+                if (!cxx || f->c_linkage || f->extern_c || n == "main") add(u.undefs, n);
+                else add(u.undefs, Ftl::Types::signature(f));
+            }
+        }
+    }
     for (u32 n : prog.asm_defs) add(u.defs, Ftl::interner().name(n));
     for (u32 n : prog.asm_undefs) add(u.undefs, Ftl::interner().name(n));
     u.summarized = true;
@@ -2476,12 +2530,28 @@ void select_members(Vec<Unit>& units) {
             if (n[i] == ':' || n[i] == ' ' || n[i] == '~') return n.substr(i + 1);
         return n;
     };
+    auto skip_sym = [](StringView n) -> bool {
+        if (n.empty() || n.starts_with("__ftl_") || n.ends_with(".guard") || n.ends_with(".init_guard")) return true;
+        if (n.find(".dispatch(") != StringView::npos || n.find("(anonymous") != StringView::npos
+            || n.find("__lambda") != StringView::npos)
+            return true;
+        if (usize dot = n.rfind('.'); dot != StringView::npos && dot + 1 < n.size()
+            && n.find('(') == StringView::npos) {
+            bool digits = true;
+            for (usize i = dot + 1; i < n.size(); ++i)
+                if (n[i] < '0' || n[i] > '9') { digits = false; break; }
+            if (digits) return true;
+        }
+        return false;
+    };
     Vec<u8> taken(units.size());
     auto take = [&](usize k) {
         taken[k] = 1;
-        lines(units[k].defs, [&](StringView n) { defined.insert(n), wanted.erase(n); });
-        lines(units[k].undefs, [&](StringView n) {
-            if (!defined.contains(n)) wanted.insert(n);
+        lines(units[k].defs_blob(), [&](StringView n) {
+            if (!skip_sym(n)) defined.insert(n), wanted.erase(n);
+        });
+        lines(units[k].undefs_blob(), [&](StringView n) {
+            if (!skip_sym(n) && !defined.contains(n)) wanted.insert(n);
         });
     };
     for (usize k = 0; k < units.size(); ++k)
@@ -2494,8 +2564,9 @@ void select_members(Vec<Unit>& units) {
         for (usize k = 0; k < units.size(); ++k) {
             if (taken[k]) continue;
             bool needed = false;
-            lines(units[k].defs, [&](StringView n) {
-                needed |= wanted.contains(n) || (!in_source.empty() && !defined.contains(n) && in_source.contains(plain(n)));
+            lines(units[k].defs_blob(), [&](StringView n) {
+                if (!skip_sym(n))
+                    needed |= wanted.contains(n) || (!in_source.empty() && !defined.contains(n) && in_source.contains(plain(n)));
             });
             if (needed) take(k), more = true;
         }
@@ -2503,7 +2574,7 @@ void select_members(Vec<Unit>& units) {
     usize w = 0;
     for (usize k = 0; k < units.size(); ++k) {
         if (!taken[k]) {
-            dropped_members.push_back({std::move(units[k].defs), std::move(units[k].undefs)});
+            dropped_members.push_back({String(units[k].defs_blob()), String(units[k].undefs_blob())});
             continue;
         }
         if (w != k) units[w] = std::move(units[k]);
@@ -2582,7 +2653,8 @@ struct MappedFile {
 #endif
 
 static void read_objects_data(const char* path, StringView d, Vec<Unit>& units, bool runtime = false,
-                              bool ir_fast = false, bool defer_globals = false) {
+                              bool ir_fast = false, bool defer_globals = false,
+                              Vec<String>* native_members = nullptr) {
     usize first = units.size();
     String foreign;
     bool thin = d.starts_with("!<thin>\n");
@@ -2594,6 +2666,13 @@ static void read_objects_data(const char* path, StringView d, Vec<Unit>& units, 
             if (foreign.empty()) foreign = what;
             return;
         }
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+        if (sec.empty() && native_members && (thin || d.starts_with("!<arch>\n"))
+            && Ftl::NativeElf::is_elf64_x64(o) && Ftl::NativeElf::elf64_type(o) == 1) {
+            native_members->emplace_back(o.data(), o.size());
+            return;
+        }
+#endif
         bool fast = allow_fast && ir_fast;
         if (!deserialize_unit(sec, u, fast, defer_globals))
             Ftl::fatal(
@@ -2660,7 +2739,7 @@ static void read_objects_data(const char* path, StringView d, Vec<Unit>& units, 
             at += 60;
             continue;
         }
-        if (!table) one(body, String(path) + "(" + member + ")", false);
+        if (!table) one(body, String(path) + "(" + member + ")", ir_fast);
         if (size >= d.size() - at - 60) break;
         at += 60 + size + (size & 1);
     }
@@ -3283,9 +3362,11 @@ static bool is_ftlc_archive(StringView d, const String& path) {
             if (thin) {
                 String file = member.starts_with('/') ? member : base_dir + member;
                 String mem = read_file(file.c_str());
-                return !Ftl::Backend::object_unit_section(mem).empty();
+                if (!Ftl::Backend::object_unit_section(mem).empty()) return true;
+                at += 60;
+                continue;
             }
-            return !Ftl::Backend::object_unit_section(body).empty();
+            if (!Ftl::Backend::object_unit_section(body).empty()) return true;
         }
         if (size >= d.size() - at - 60) break;
         at += 60 + size + (size & 1);
@@ -3361,15 +3442,23 @@ static String build_glibc_bridge_ir_unit(const Options& opt) {
         "int dladdr(const void*, void*);\n"
         "int pthread_create(unsigned long*, const void*, void*(*)(void*), void*);\n"
         "int pthread_join(unsigned long, void**);\n"
+        "int pthread_detach(unsigned long);\n"
         "void pthread_exit(void*);\n"
         "unsigned long pthread_self(void);\n"
+        "int pthread_getattr_np(unsigned long, void*);\n"
+        "void* __ftl_self_tp(void);\n"
+        "int __ftl_thread_tid(unsigned long);\n"
         "int fork(void);\n"
         "void exit(int);\n"
         "void __ftl_callback_enter(void);\n"
+        "long __ftl_fnptr_raw(long);\n"
+        "long __ftl_fnptr_raw_wide(long);\n"
         "void __ftl_bridge_keep(void) {\n"
         "  (void)dlopen; (void)dlsym; (void)dlclose; (void)dlerror; (void)dladdr;\n"
-        "  (void)pthread_create; (void)pthread_join; (void)pthread_exit; (void)pthread_self;\n"
+        "  (void)pthread_create; (void)pthread_join; (void)pthread_detach; (void)pthread_exit;\n"
+        "  (void)pthread_self; (void)pthread_getattr_np; (void)__ftl_self_tp; (void)__ftl_thread_tid;\n"
         "  (void)fork; (void)exit; (void)__ftl_callback_enter;\n"
+        "  (void)__ftl_fnptr_raw; (void)__ftl_fnptr_raw_wide;\n"
         "}\n";
     bool saved_bridge = Ftl::glibc_bridge;
     bool saved_no_warn = Ftl::diag_no_warnings();
@@ -3472,6 +3561,7 @@ int compile_ir_link(Options& opt, Vec<Unit>& units) {
         cxx |= u.cxx;
         if (!opt.level_given) opt.opt_level = max(opt.opt_level, u.opt_level);
         opt.isa |= u.isa;
+        if (u.link.debug) opt.link.debug = true;
         if (u.link.glibc_bridge && !opt.no_glibc_bridge) opt.link.glibc_bridge = true;
         else any_no_bridge = true;
     }
@@ -3517,6 +3607,9 @@ int compile_ir_link(Options& opt, Vec<Unit>& units) {
     li_opts.export_extern_c = opt.native.use_et_rel();
     li_opts.allow_unresolved_extern_c = opt.native.emit_elf_object || opt.native.build_shared;
     li_opts.bridge_override = bridge_override;
+    li_opts.allow_multiple_definition = std::any_of(
+        opt.wl_order_flags.begin(), opt.wl_order_flags.end(),
+        [](const auto& p) { return p.second == "--allow-multiple-definition"; });
     if (!native_syms.empty()) li_opts.native_syms = &native_syms;
 #else
     li_opts.main_optional = opt.assembly || opt.reactor;
@@ -3638,7 +3731,7 @@ int compile_ir_link(Options& opt, Vec<Unit>& units) {
 
 int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<Unit>* front_units = object && units && units->size() == 1 ? nullptr : units;
-    if (front_units && !object && !opt.preprocess && !opt.syntax_only && opt.ir_link && !opt.link.debug
+    if (front_units && !object && !opt.preprocess && !opt.syntax_only && opt.ir_link
         && opt.pgo == Options::Pgo::None && opt.facts.empty() && !opt.emit_ir && !opt.assembly && !units->empty()) {
         bool all_ir = true;
         String first_why;
@@ -3725,6 +3818,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             opt.isa |= pragma_program_isa(u.src, u.isa, u.scan.pragmas);
             if (u.strict_std) Ftl::lex_options.strict_std = true, opt.strict_std = true;
             if (u.cxx26) Ftl::lex_options.cxx26 = true;
+            if (u.openmp) Ftl::lex_options.openmp = true;
             Ftl::lex_options.contracts = max(Ftl::lex_options.contracts, u.contracts);
             for (const LinkFlagField& f : link_flag_fields)
                 if (u.link.*f.flag != LinkFlags{}.*f.flag) opt.link.*f.flag = u.link.*f.flag;
@@ -3778,7 +3872,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         if (units) src.reserve(head.size() + (*units)[0].src.size() + 16384), src += head, src += (*units)[0].src;
         else src = read_source(opt.input, head);
         StringView body = StringView(src).substr(head.size());
-        Ftl::lex_options.cxx26 = opt.cxx26, Ftl::lex_options.contracts = opt.contracts;
+        Ftl::lex_options.cxx26 = opt.cxx26, Ftl::lex_options.openmp = opt.openmp, Ftl::lex_options.contracts = opt.contracts;
         if (warn_requested(Warn::Include)) main_text = body, hygiene = true;
         code_flags(opt);
         TextScan own = scan_text(body);
@@ -4026,6 +4120,21 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         return 0;
     }
     if (object) {
+#if defined(FTL_OS_LINUX) && defined(FTL_ARCH_X64)
+        if (opt.ir_obj && prog.ir_link && prog.ir_link->fallback_reason == "inline-asm-symbol-refs"
+            && !prog.asm_defs.empty()
+            && std::none_of(prog.funcs.begin(), prog.funcs.end(), [&](const Func* f) {
+                   if (!f->body || f->runtime || f->implicit || contains(prog.asm_defs, f->name)) return false;
+                   StringView nm = interner().name(f->name);
+                   return !nm.starts_with("__ftl_");
+               })) {
+            opt.native.emit_elf_object = true;
+            opt.output = object;
+            object = nullptr;
+        }
+#endif
+    }
+    if (object) {
         if (cache_session) cache_session->inputs_done();
         Unit& u = (*units)[0];
         UnorderedSet<StringView> seen;
@@ -4042,7 +4151,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             IR::LowerOptions lo;
             lo.lifetime_marks = opt.opt_level > 0;
             lo.strict_aliasing = opt.link.strict_aliasing && !lx.may_alias;
-            lo.debug = false;
+            lo.debug = opt.link.debug;
             lo.call_scan = opt.opt_level == 0;
             lo.nonnull = opt.opt_level >= 2 && !sanitize.checks && opt.link.delete_null_checks;
             lo.link = false;
@@ -4054,7 +4163,14 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             lo.unit_meta = &um;
             lo.unit_all_funcs = &all_funcs;
             IR::Module mod = IR::lower(prog, lo);
-            u.ir = IR::serialize_ir_unit(mod, all_funcs, um);
+            String ir_defs, ir_undefs;
+            u.ir = IR::serialize_ir_unit(mod, all_funcs, um, &ir_defs, &ir_undefs);
+            if (um.fallback_reason.empty()) {
+                for (u32 n : prog.asm_defs) ir_defs.append(Ftl::interner().name(n)), ir_defs += '\n';
+                for (u32 n : prog.asm_undefs) ir_undefs.append(Ftl::interner().name(n)), ir_undefs += '\n';
+                u.defs = std::move(ir_defs);
+                u.undefs = std::move(ir_undefs);
+            }
         }
         String obj = Ftl::Backend::object_file(serialize_unit(u));
         write_whole(object, obj);
@@ -5056,6 +5172,11 @@ int compile_main(Options& opt) {
     Vec<MappedFile> mapped_inputs(opt.inputs.size());
     Vec<u8> slot_is_ftlc(opt.inputs.size(), 0);
     Vec<Vec<Unit>> slot_units(opt.inputs.size());
+    Vec<Vec<String>> slot_native_members(opt.inputs.size());
+    struct TempObjGuard {
+        Vec<String> paths;
+        ~TempObjGuard() { for (const String& p : paths) unlink(p.c_str()); }
+    } temp_native_objs;
     {
         Vec<u32> obj_slots;
         obj_slots.reserve(opt.inputs.size());
@@ -5063,7 +5184,7 @@ int compile_main(Options& opt) {
             const char* in = opt.inputs[k];
             if (is_object_path(in) && !is_shared_path(in)) obj_slots.push_back(u32(k));
         }
-        bool ir_fast = opt.ir_link && !opt.link.debug && !opt.emit_ir && !opt.assembly && !opt.preprocess
+        bool ir_fast = opt.ir_link && !opt.emit_ir && !opt.assembly && !opt.preprocess
             && !opt.syntax_only && opt.pgo == Options::Pgo::None && opt.facts.empty();
         if (!obj_slots.empty()) {
             u64 work = max<u64>(u64(obj_slots.size()) * 256 * Ftl::work_ns,
@@ -5078,16 +5199,19 @@ int compile_main(Options& opt) {
                     read_objects_data(in, d, slot_units[k], false, ir_fast, true);
                 } else if (is_arch && is_ftlc_archive(d, in)) {
                     slot_is_ftlc[k] = 2;
+                    if (d.starts_with("!<arch>\n"))
+                        read_objects_data(in, d, slot_units[k], false, ir_fast, true, &slot_native_members[k]);
                 }
             });
         }
     }
+    bool in_whole_archive = false;
     for (usize k = 0; k <= opt.inputs.size(); ++k) {
         for (const auto& wf : opt.wl_order_flags) {
             if (wf.first != k) continue;
             using K = Ftl::NativeElf::NativeInputKind;
-            if (wf.second == "--whole-archive") opt.native.inputs.push_back({K::WholeArchiveStart, {}, {}});
-            else if (wf.second == "--no-whole-archive") opt.native.inputs.push_back({K::WholeArchiveEnd, {}, {}});
+            if (wf.second == "--whole-archive") in_whole_archive = true, opt.native.inputs.push_back({K::WholeArchiveStart, {}, {}});
+            else if (wf.second == "--no-whole-archive") in_whole_archive = false, opt.native.inputs.push_back({K::WholeArchiveEnd, {}, {}});
             else if (wf.second == "--as-needed") opt.native.inputs.push_back({K::AsNeededStart, {}, {}});
             else if (wf.second == "--no-as-needed") opt.native.inputs.push_back({K::AsNeededEnd, {}, {}});
             else opt.native.inputs.push_back({K::WlFlag, wf.second, {}});
@@ -5099,6 +5223,8 @@ int compile_main(Options& opt) {
                 if (!load_native_obj_or_archive(lib_paths[l], d, opt.native, true))
                     Ftl::fatal("'%s': unsupported native library format", lib_paths[l].c_str());
             } else if (!lib_units[l].empty() && first_mention(lib_paths[l])) {
+                if (in_whole_archive)
+                    for (Unit& u : lib_units[l]) u.member = false;
                 std::ranges::move(lib_units[l], std::back_inserter(units));
             }
         }
@@ -5112,20 +5238,52 @@ int compile_main(Options& opt) {
         } else {
             StringView d = mapped_inputs[k].view();
             if (Ftl::Track::on()) Ftl::Track::read(in, d);
-            if (slot_is_ftlc[k] == 1) {
-                for (Unit& u : slot_units[k]) {
-                    Ftl::sanitize.checks |= u.san_checks;
-                    Ftl::sanitize.abort |= u.san_abort;
-                    Ftl::sanitize.trap |= u.san_trap;
-                    Ftl::sanitize.cxx20_shift |= u.san_cxx20_shift;
-                    for (String& ed : u.unit_embed_dirs)
-                        if (!contains(embed_dirs, ed)) embed_dirs.push_back(std::move(ed));
-                    u.unit_embed_dirs.clear();
-                    units.push_back(std::move(u));
+            if (slot_is_ftlc[k] == 1 || (slot_is_ftlc[k] == 2 && (!slot_units[k].empty() || !slot_native_members[k].empty()))) {
+                if (slot_is_ftlc[k] == 1 || first_mention(in)) {
+                    for (Unit& u : slot_units[k]) {
+                        if (in_whole_archive) u.member = false;
+                        Ftl::sanitize.checks |= u.san_checks;
+                        Ftl::sanitize.abort |= u.san_abort;
+                        Ftl::sanitize.trap |= u.san_trap;
+                        Ftl::sanitize.cxx20_shift |= u.san_cxx20_shift;
+                        for (String& ed : u.unit_embed_dirs)
+                            if (!contains(embed_dirs, ed)) embed_dirs.push_back(std::move(ed));
+                        u.unit_embed_dirs.clear();
+                        units.push_back(std::move(u));
+                    }
+                    for (const String& nm : slot_native_members[k]) {
+                        String tmpl = Ftl::temp_root() + "/ftlc-mix-XXXXXX";
+                        int fd = mkstemp(tmpl.data());
+                        if (fd < 0) Ftl::fatal("cannot create temp object for mixed archive: %s", std::strerror(errno));
+                        close(fd);
+                        String obj = tmpl + ".o";
+                        unlink(tmpl.c_str());
+                        write_whole(obj, nm);
+                        temp_native_objs.paths.push_back(obj);
+                        load_native_obj_or_archive(obj, nm, opt.native);
+                    }
                 }
                 slot_units[k].clear();
+                slot_native_members[k].clear();
             } else if (slot_is_ftlc[k] == 2) {
-                if (first_mention(in)) read_objects_data(in, d, units, false, false, false);
+                if (first_mention(in)) {
+                    usize before = units.size();
+                    Vec<String> extra_nat;
+                    read_objects_data(in, d, units, false, false, false, &extra_nat);
+                    if (in_whole_archive)
+                        for (usize ui = before; ui < units.size(); ++ui) units[ui].member = false;
+                    for (const String& nm : extra_nat) {
+                        String tmpl = Ftl::temp_root() + "/ftlc-mix-XXXXXX";
+                        int fd = mkstemp(tmpl.data());
+                        if (fd < 0) Ftl::fatal("cannot create temp object for mixed archive: %s", std::strerror(errno));
+                        close(fd);
+                        String obj = tmpl + ".o";
+                        unlink(tmpl.c_str());
+                        write_whole(obj, nm);
+                        temp_native_objs.paths.push_back(obj);
+                        load_native_obj_or_archive(obj, nm, opt.native);
+                    }
+                }
             } else if (!load_native_obj_or_archive(in, d, opt.native)) {
                 read_objects_data(in, d, units, false, false, false);
             }

@@ -381,7 +381,7 @@ struct Deduction {
         if (a->kind == TypeKind::Dep && a->tmpl) {
             if (a->count != p->count) return false;
             *tt = a->tmpl;
-            bool ttps = p->tmpl->ttp_index >= 0 && a->tmpl->ttp_index >= 0 && !p->tmpl->ttp_pack;
+            bool ttps = !ordering && p->tmpl->ttp_index >= 0 && a->tmpl->ttp_index >= 0 && !p->tmpl->ttp_pack;
             for (usize j = 0; j < a->params.size() && (!ttps || j < n); ++j) al.push_back({a->params[j]});
             return true;
         }
@@ -773,7 +773,10 @@ static bool tparams_given(const Type* t, u64 n) {
     if (t->vph == 1 && is_value_param(t->count)) return given_bit(n, value_param_index(t->count));
     switch (t->vkind()) {
         case TypeKind::TParam: return !t->pack && t->count >= 0 && given_bit(n, usize(t->count));
+        case TypeKind::Void:
+            return !(t->tmpl && t->tmpl->ttp_index >= 0) || given_bit(n, usize(t->tmpl->ttp_index));
         case TypeKind::Dep:
+            if (t->tmpl && t->tmpl->ttp_index >= 0 && !given_bit(n, usize(t->tmpl->ttp_index))) return false;
             for (const Type* p : t->params)
                 if (!p || p->count == Type::ctad_count || !tparams_given(p, n)) return false;
             return t->count != Type::ctad_count;

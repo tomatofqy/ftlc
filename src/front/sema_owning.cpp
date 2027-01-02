@@ -510,7 +510,7 @@ Expr* Parser::assign_owning(Expr* l, Expr* r, bool user) {
     if (l->ty->is_string()) {
         if (cxx() && r->kind == ExprKind::InitList && r->args().size() != 1)
             r = r->args().empty() ? str_literal("", r->loc) : check_init(string_type, r);
-        if (r->ty->nullp)
+        if (r->ty->nullp && diag_cxx_std() >= 2023)
             return soft_error(r->loc, "call to deleted function: std::string from std::nullptr_t");
         return string_assign(l, r, user);
     }

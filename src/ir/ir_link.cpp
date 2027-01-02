@@ -299,7 +299,8 @@ void write_func_header(BinWriter& w, const Function& f, const FuncLinkMeta& fm) 
 }
 
 void write_func_body(BinWriter& w, const Function& f, const UnorderedMap<const Function*, u32>& fn_index,
-                     const Vec<i32>& glob_remap, const Vec<i32>& str_remap) {
+                     const Vec<i32>& glob_remap, const Vec<i32>& str_remap,
+                     const UnorderedMap<u32, u32>* dbg_map = nullptr) {
     BinWriter bw;
     bw.i32v(f.next_id);
     bw.u32v(u32(f.switches.size()));
@@ -360,6 +361,21 @@ void write_func_body(BinWriter& w, const Function& f, const UnorderedMap<const F
             }
             bw.u32v(u32(i->ops.size()));
             for (const Inst* op : i->ops) bw.i32v(op ? op->id : -1);
+        }
+    }
+    if (dbg_map) {
+        u32 nz = 0;
+        for (u32 ln : f.lines) if (ln) ++nz;
+        bw.u32v(nz);
+        for (usize k = 0; k < f.lines.size(); ++k) {
+            u32 ln = f.lines[k];
+            if (!ln) continue;
+            u32 raw = ln & ~body_line_flag;
+            u32 mapped = 0;
+            if (auto dit = dbg_map->find(raw); dit != dbg_map->end() && dit->second)
+                mapped = dit->second | (ln & body_line_flag);
+            bw.u32v(u32(k));
+            bw.u32v(mapped);
         }
     }
     w.u32v(u32(bw.out.size()));
@@ -496,13 +512,15 @@ struct ParsedUnit {
     Vec<WeakAddrMeta> weak_addrs;
     Vec<WeakInitMeta> weak_inits;
     Vec<Pair<u32, u32>> tu_inits;
+    Vec<StringView> dbg_files;
+    Vec<Pair<u32, u32>> dbg_locs;
     // Per-function index into inst_relocs (sorted by func_idx)
     UnorderedMap<u32, Vec<usize>> relocs_by_fn;
     i32 exc_flag_global = -1;
     i32 first_fn_id = 16;
     i32 tu_tls_fini = -1;
     bool ok = false;
-    bool cxx = false, has_coroutines = false, gnu_vectors = false;
+    bool cxx = false, has_coroutines = false, gnu_vectors = false, has_debug = false;
 };
 
 static inline u64 hash_sym_sv(StringView s) {
@@ -578,6 +596,7 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
     u.cxx = (uflags & 1u) != 0;
     u.has_coroutines = (uflags & 2u) != 0;
     u.gnu_vectors = (uflags & 4u) != 0;
+    u.has_debug = (uflags & 8u) != 0;
     u.exc_flag_global = r.i32v();
     u.first_fn_id = r.i32v();
     u.tu_tls_fini = r.i32v();
@@ -846,6 +865,18 @@ bool parse_ir_unit_header(StringView blob, ParsedUnit& u) {
         u.tu_inits[i].second = r.u32v();
     }
 
+    if (u.has_debug) {
+        u32 n_df = r.u32v();
+        u.dbg_files.resize(n_df);
+        for (u32 i = 0; i < n_df; ++i) u.dbg_files[i] = r.str_view();
+        u32 n_dl = r.u32v();
+        u.dbg_locs.resize(n_dl);
+        for (u32 i = 0; i < n_dl; ++i) {
+            u.dbg_locs[i].first = r.u32v();
+            u.dbg_locs[i].second = r.u32v();
+        }
+    }
+
     u.ok = !r.bad;
     if (u.ok) {
         const char* kb = u.key_buf.data();
@@ -903,6 +934,7 @@ struct RemapCtx {
     Vec<Pair<Inst*, i64>>* fp_consts = nullptr;
     u8* has_ext_call = nullptr;
     MatEdges* edges = nullptr;
+    u32 dbg_loc_base = 0;
 };
 
 bool materialize_func_body(Function* f, const ParsedFuncHeader& fh, u32 local_fn_idx, const RemapCtx& ctx) {
@@ -1027,6 +1059,19 @@ bool materialize_func_body(Function* f, const ParsedFuncHeader& fh, u32 local_fn
             b->insts[k] = inst;
         }
     }
+    if (ctx.pu && ctx.pu->has_debug) {
+        u32 nz = r.u32v();
+        if (nz > 0) {
+            f->lines.assign(usize(f->next_id), 0);
+            for (u32 j = 0; j < nz; ++j) {
+                u32 idx = r.u32v();
+                u32 dl = r.u32v();
+                u32 raw = dl & ~body_line_flag;
+                if (idx < f->lines.size() && raw)
+                    f->lines[idx] = (raw + ctx.dbg_loc_base) | (dl & body_line_flag);
+            }
+        }
+    }
     if (r.bad) return false;
     if (ctx.edges) {
         if (!tl_callees.empty()) {
@@ -1115,7 +1160,9 @@ void link_edge(Block* from, Block* to) {
 
 // Synthesize a function-pointer or std::function wrapper dispatcher over global (fn_id -> Function*).
 void synth_fp_dispatcher(Function* d, const Vec<Pair<i64, Function*>>& arms, bool is_wrapper,
-                         Function* fp_wide_fallback = nullptr) {
+                         Function* fp_wide_fallback = nullptr,
+                         Function* fp_raw_fallback = nullptr,
+                         Function* fp_raw_wide_fallback = nullptr) {
     reset_func_cfg(d);
     Block* entry = d->new_block();
     Vec<Inst*> args;
@@ -1127,13 +1174,46 @@ void synth_fp_dispatcher(Function* d, const Vec<Pair<i64, Function*>>& arms, boo
     usize id_idx = (d->dispatch_arg >= 0 && usize(d->dispatch_arg) < args.size()) ? usize(d->dispatch_arg) : 0;
     Inst* id_val = args[id_idx];
 
-    Block* def_blk = d->new_block();
-    if (fp_wide_fallback && !is_wrapper) {
+    Function* raw_target = nullptr;
+    if (!is_wrapper && (fp_raw_fallback || fp_raw_wide_fallback)) {
+        auto is_scalar_ty = [](Ty t) {
+            return t == Ty::I8 || t == Ty::I16 || t == Ty::I32 || t == Ty::I64 || t == Ty::F32 || t == Ty::F64;
+        };
+        bool ok = (d->ret_ty == Ty::None || is_scalar_ty(d->ret_ty));
+        usize n_ints = 0, n_floats = 0;
+        for (usize i = 0; i < args.size() && ok; ++i) {
+            if (i == id_idx) continue;
+            Ty t = args[i]->ty;
+            if (!is_scalar_ty(t)) { ok = false; break; }
+            if (t == Ty::F32 || t == Ty::F64) ++n_floats;
+            else ++n_ints;
+        }
+        if (ok && n_floats <= 8) {
+            if (n_ints <= 5) raw_target = fp_raw_fallback;
+            else if (n_ints <= 15) raw_target = fp_raw_wide_fallback;
+        }
+    }
+
+    auto emit_raw = [&](Block* blk) {
+        Inst* id64 = id_val->ty == Ty::I64 ? id_val : append_inst(d, blk, Op::SExt, Ty::I64, {id_val});
+        Inst* call = d->new_inst(Op::Call, d->ret_ty);
+        call->callee = raw_target;
+        call->ops.push_back(id64);
+        for (usize i = 0; i < args.size(); ++i) {
+            if (i == id_idx) continue;
+            call->ops.push_back(args[i]);
+        }
+        blk->append(call);
+        if (d->ret_ty == Ty::None) append_inst(d, blk, Op::Ret, Ty::None);
+        else append_inst(d, blk, Op::Ret, Ty::None, {call});
+    };
+
+    auto emit_wide = [&](Block* blk) {
         // Pack up to 6 integer args and 8 float args into __ftl_fp_wide_{i,f}(id, i0..i5, f0..f7).
         constexpr usize kWideInts = 6, kWideSses = 8;
         Vec<Inst*> wargs;
         wargs.reserve(1 + kWideInts + kWideSses);
-        Inst* id64 = id_val->ty == Ty::I64 ? id_val : append_inst(d, def_blk, Op::SExt, Ty::I64, {id_val});
+        Inst* id64 = id_val->ty == Ty::I64 ? id_val : append_inst(d, blk, Op::SExt, Ty::I64, {id_val});
         wargs.push_back(id64);
         Vec<Inst*> ints(kWideInts, nullptr), sses(kWideSses, nullptr);
         usize ni = 0, nf = 0;
@@ -1142,18 +1222,18 @@ void synth_fp_dispatcher(Function* d, const Vec<Pair<i64, Function*>>& arms, boo
             Inst* v = args[i];
             if (v->ty == Ty::F64 || v->ty == Ty::F32) {
                 if (nf < kWideSses)
-                    sses[nf++] = v->ty == Ty::F64 ? v : append_inst(d, def_blk, Op::FExt, Ty::F64, {v});
+                    sses[nf++] = v->ty == Ty::F64 ? v : append_inst(d, blk, Op::FExt, Ty::F64, {v});
             } else {
                 if (ni < kWideInts)
-                    ints[ni++] = v->ty == Ty::I64 ? v : append_inst(d, def_blk, Op::ZExt, Ty::I64, {v});
+                    ints[ni++] = v->ty == Ty::I64 ? v : append_inst(d, blk, Op::ZExt, Ty::I64, {v});
             }
         }
         for (usize k = 0; k < kWideInts; ++k)
-            wargs.push_back(ints[k] ? ints[k] : append_inst(d, def_blk, Op::Const, Ty::I64, {}, 0));
+            wargs.push_back(ints[k] ? ints[k] : append_inst(d, blk, Op::Const, Ty::I64, {}, 0));
         for (usize k = 0; k < kWideSses; ++k) {
             if (sses[k]) wargs.push_back(sses[k]);
             else {
-                Inst* zf = append_inst(d, def_blk, Op::FConst, Ty::F64);
+                Inst* zf = append_inst(d, blk, Op::FConst, Ty::F64);
                 zf->fimm = 0.0;
                 wargs.push_back(zf);
             }
@@ -1161,17 +1241,35 @@ void synth_fp_dispatcher(Function* d, const Vec<Pair<i64, Function*>>& arms, boo
         Inst* call = d->new_inst(Op::Call, fp_wide_fallback->ret_ty);
         call->callee = fp_wide_fallback;
         for (Inst* a : wargs) call->ops.push_back(a);
-        def_blk->append(call);
+        blk->append(call);
         if (d->ret_ty == Ty::None) {
-            append_inst(d, def_blk, Op::Ret, Ty::None);
+            append_inst(d, blk, Op::Ret, Ty::None);
         } else {
             Inst* rv = call;
             if (rv->ty != d->ret_ty) {
-                if (rv->ty == Ty::I64 && d->ret_ty == Ty::I32) rv = append_inst(d, def_blk, Op::Trunc, Ty::I32, {rv});
-                else if (rv->ty == Ty::F64 && d->ret_ty == Ty::F32) rv = append_inst(d, def_blk, Op::FTrunc, Ty::F32, {rv});
+                if (rv->ty == Ty::I64 && d->ret_ty == Ty::I32) rv = append_inst(d, blk, Op::Trunc, Ty::I32, {rv});
+                else if (rv->ty == Ty::F64 && d->ret_ty == Ty::F32) rv = append_inst(d, blk, Op::FTrunc, Ty::F32, {rv});
             }
-            append_inst(d, def_blk, Op::Ret, Ty::None, {rv});
+            append_inst(d, blk, Op::Ret, Ty::None, {rv});
         }
+    };
+
+    Block* def_blk = d->new_block();
+    if (fp_wide_fallback && !is_wrapper && raw_target) {
+        Inst* id64 = id_val->ty == Ty::I64 ? id_val : append_inst(d, def_blk, Op::SExt, Ty::I64, {id_val});
+        Inst* thresh = append_inst(d, def_blk, Op::Const, Ty::I64, {}, 0x10000);
+        Inst* is_raw = append_inst(d, def_blk, Op::Uge, Ty::I32, {id64, thresh});
+        Block* raw_blk = d->new_block();
+        Block* wide_blk = d->new_block();
+        append_inst(d, def_blk, Op::CondBr, Ty::None, {is_raw});
+        link_edge(def_blk, raw_blk);
+        link_edge(def_blk, wide_blk);
+        emit_raw(raw_blk);
+        emit_wide(wide_blk);
+    } else if (raw_target && !is_wrapper) {
+        emit_raw(def_blk);
+    } else if (fp_wide_fallback && !is_wrapper) {
+        emit_wide(def_blk);
     } else if (d->ret_ty == Ty::None) {
         append_inst(d, def_blk, Op::Ret, Ty::None);
     } else if (d->ret_ty == Ty::F64 || d->ret_ty == Ty::F32) {
@@ -1190,16 +1288,10 @@ void synth_fp_dispatcher(Function* d, const Vec<Pair<i64, Function*>>& arms, boo
         return;
     }
 
-    // Populate fnptr_table for x64 jump-table lowering when non-wrapper, dense, and no wide fallback.
-    if (!is_wrapper && !fp_wide_fallback) {
-        i64 top = 0;
-        for (auto [id, fn] : arms) top = max(top, id);
-        if (top > 0 && top < 1000000) {
-            d->fnptr_table.assign(usize(top) + 1, arms[0].second);
-            for (auto [id, fn] : arms)
-                if (id >= 0) d->fnptr_table[usize(id)] = fn;
-        }
-    }
+    // Do not populate d->fnptr_table here: x64 codegen jumps directly to fnptr_table[id]
+    // with the dispatcher's (id, args...) ABI (which requires id-stripping wrapper thunks),
+    // and global FuncIds across large multi-TU builds are sparse per signature. The Op::Switch
+    // below dispatches with exact ABI and O(log N) / dense-range codegen.
 
     SwitchTable st{0, u32(arms.size()), false, ~0u};
     d->switches.push_back(st);
@@ -1759,7 +1851,8 @@ void synth_call_seq(Function* f, const Vec<Function*>& callees) {
 
 } // namespace
 
-String serialize_ir_unit(const Module& mod, const Vec<Function*>& all_funcs, const UnitMeta& meta) {
+String serialize_ir_unit(const Module& mod, const Vec<Function*>& all_funcs, const UnitMeta& meta,
+                         String* defs_out, String* undefs_out) {
     BinWriter w;
     w.bytes(ir_magic, 8);
     w.u32v(ir_version);
@@ -1824,7 +1917,40 @@ String serialize_ir_unit(const Module& mod, const Vec<Function*>& all_funcs, con
     for (usize i = 0; i < ng_total; ++i)
         if (glob_live[i]) glob_remap[i] = i32(live_globs.size()), live_globs.push_back(u32(i));
 
-    u8 uflags = (meta.cxx ? 1u : 0u) | (meta.has_coroutines ? 2u : 0u) | (meta.gnu_vectors ? 4u : 0u);
+    bool has_debug = false;
+    for (const Function* f : all_funcs) {
+        if (f->decl_line || !f->lines.empty()) { has_debug = true; break; }
+    }
+    Vec<String> dbg_files;
+    UnorderedMap<String, u32> dbg_file_idx;
+    Vec<Pair<u32, u32>> dbg_locs;
+    UnorderedMap<u32, u32> dbg_loc_map;
+    if (has_debug) {
+        auto add_loc = [&](u32 expanded) {
+            u32 raw = expanded & ~body_line_flag;
+            if (!raw || dbg_loc_map.contains(raw)) return;
+            const char* file = nullptr;
+            u32 line = 0;
+            if (!diag_line_file(raw, &file, &line, true) || !file || !*file || file[0] == '<') {
+                dbg_loc_map.emplace(raw, 0u);
+                return;
+            }
+            auto [fit, ffresh] = dbg_file_idx.try_emplace(String(file), u32(dbg_files.size()));
+            if (ffresh) dbg_files.push_back(fit->first);
+            u32 lid = u32(dbg_locs.size()) + 1;
+            dbg_locs.push_back({fit->second, line});
+            dbg_loc_map.emplace(raw, lid);
+        };
+        for (const Function* f : all_funcs) {
+            if (f->decl_line) add_loc(f->decl_line);
+            for (u32 ln : f->lines)
+                if (ln) add_loc(ln);
+        }
+        if (dbg_locs.empty()) has_debug = false;
+    }
+
+    u8 uflags = (meta.cxx ? 1u : 0u) | (meta.has_coroutines ? 2u : 0u) | (meta.gnu_vectors ? 4u : 0u)
+              | (has_debug ? 8u : 0u);
     w.u8v(uflags);
     i32 remapped_exc = (meta.exc_flag_global >= 0 && usize(meta.exc_flag_global) < ng_total)
                            ? glob_remap[usize(meta.exc_flag_global)]
@@ -1867,12 +1993,77 @@ String serialize_ir_unit(const Module& mod, const Vec<Function*>& all_funcs, con
     fn_index.reserve(all_funcs.size() * 2 + 16);
     for (usize i = 0; i < all_funcs.size(); ++i) fn_index[all_funcs[i]] = u32(i);
 
+    if (defs_out && undefs_out) {
+        defs_out->clear();
+        undefs_out->clear();
+        auto add_sym = [](String& out, StringView s) {
+            if (!s.empty()) out.append(s), out += '\n';
+        };
+        Vec<u8> fn_used(all_funcs.size(), 0);
+        for (usize i = 0; i < all_funcs.size(); ++i) {
+            const Function* f = all_funcs[i];
+            for (const Block* b : f->blocks)
+                for (const Inst* inst : b->insts)
+                    if (inst->op == Op::Call && inst->callee)
+                        if (auto it = fn_index.find(inst->callee); it != fn_index.end())
+                            fn_used[it->second] = 1;
+        }
+        for (const FpEntryMeta& fp : meta.fp_entries)
+            if (!fp.is_weak && fp.func_idx < fn_used.size()) fn_used[fp.func_idx] = 1;
+        for (const PolyClassMeta& pc : meta.poly_classes) {
+            if (!pc.has_objects) continue;
+            for (const PolyVOverrideMeta& v : pc.voverrides)
+                if (v.target_func_idx < fn_used.size()) fn_used[v.target_func_idx] = 1;
+            if (pc.ddel_func_idx >= 0 && usize(pc.ddel_func_idx) < fn_used.size())
+                fn_used[usize(pc.ddel_func_idx)] = 1;
+            if (pc.mdel_func_idx >= 0 && usize(pc.mdel_func_idx) < fn_used.size())
+                fn_used[usize(pc.mdel_func_idx)] = 1;
+        }
+        for (const ExcTypeMeta& et : meta.exc_types)
+            if (et.dtor_func_idx >= 0 && usize(et.dtor_func_idx) < fn_used.size())
+                fn_used[usize(et.dtor_func_idx)] = 1;
+        for (const CallableEntryMeta& ce : meta.callables)
+            if (ce.mgr_func_idx >= 0 && usize(ce.mgr_func_idx) < fn_used.size())
+                fn_used[usize(ce.mgr_func_idx)] = 1;
+        for (const CallableInvokeMeta& ci : meta.callable_invokes)
+            if (ci.invoke_func_idx < fn_used.size()) fn_used[ci.invoke_func_idx] = 1;
+        for (usize i = 0; i < meta.funcs.size(); ++i) {
+            const FuncLinkMeta& fm = meta.funcs[i];
+            if (fm.disp_kind != DispKind::None && fm.default_fn >= 0
+                && usize(fm.default_fn) < fn_used.size() && fn_used[i])
+                fn_used[usize(fm.default_fn)] = 1;
+        }
+        for (usize i = 0; i < meta.funcs.size(); ++i) {
+            const FuncLinkMeta& fm = meta.funcs[i];
+            if (fm.link_sym.empty() || fm.is_tu_init || fm.is_tu_tls_fini) continue;
+            if (fm.kind == LinkKind::Strong || fm.kind == LinkKind::Weak || fm.kind == LinkKind::Comdat)
+                add_sym(*defs_out, fm.link_sym);
+            else if (fm.kind == LinkKind::ExternDecl && fn_used[i])
+                add_sym(*undefs_out, fm.link_sym);
+        }
+        for (u32 gi : live_globs) {
+            const GlobalLinkMeta& gm = meta.globals[gi];
+            if (gm.link_sym.empty()) continue;
+            if (gm.kind == LinkKind::Strong || gm.kind == LinkKind::Weak || gm.kind == LinkKind::Comdat)
+                add_sym(*defs_out, gm.link_sym);
+            else if (gm.kind == LinkKind::ExternDecl)
+                add_sym(*undefs_out, gm.link_sym);
+        }
+    }
+
     w.u32v(u32(all_funcs.size()));
     for (usize i = 0; i < all_funcs.size(); ++i) {
-        const Function& f = *all_funcs[i];
+        Function& f = *all_funcs[i];
         const FuncLinkMeta& fm = meta.funcs[i];
+        u32 saved_dl = f.decl_line;
+        if (has_debug && f.decl_line) {
+            u32 raw = f.decl_line & ~body_line_flag;
+            auto dit = dbg_loc_map.find(raw);
+            f.decl_line = (dit != dbg_loc_map.end() && dit->second) ? (dit->second | (saved_dl & body_line_flag)) : 0;
+        }
         write_func_header(w, f, fm);
-        if (!f.blocks.empty()) write_func_body(w, f, fn_index, glob_remap, str_remap);
+        f.decl_line = saved_dl;
+        if (!f.blocks.empty()) write_func_body(w, f, fn_index, glob_remap, str_remap, has_debug ? &dbg_loc_map : nullptr);
     }
 
     w.u32v(u32(meta.inst_relocs.size()));
@@ -1951,6 +2142,13 @@ String serialize_ir_unit(const Module& mod, const Vec<Function*>& all_funcs, con
 
     w.u32v(u32(meta.tu_inits.size()));
     for (const auto& [prio, fidx] : meta.tu_inits) w.u32v(prio), w.u32v(fidx);
+
+    if (has_debug) {
+        w.u32v(u32(dbg_files.size()));
+        for (const String& df : dbg_files) w.str(df);
+        w.u32v(u32(dbg_locs.size()));
+        for (const auto& [fi, li] : dbg_locs) w.u32v(fi), w.u32v(li);
+    }
 
     return std::move(w.out);
 }
@@ -2103,6 +2301,10 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             } else {
                 GlobalWinner& gw = e->val;
                 if (gw.kind == LinkKind::Strong && pg.kind == LinkKind::Strong) {
+                    if (opts.allow_multiple_definition) {
+                        glob_maps[u][g] = gw.out_idx;
+                        continue;
+                    }
                     fatal("multiple definition of global '{}'", key);
                 }
                 int r_new = glob_rank(pg.kind), r_old = glob_rank(gw.kind);
@@ -2357,6 +2559,10 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 fw.is_extern_c |= fh.is_extern_c;
                 if (fw.fp_params.empty() && !fh.fp_params.empty()) fw.fp_params = std::move(fh.fp_params);
                 if (fw.kind == LinkKind::Strong && fw.has_body && fh.kind == LinkKind::Strong && fh.has_body) {
+                    if (opts.allow_multiple_definition) {
+                        fn_maps[u][f] = fw.fn;
+                        continue;
+                    }
                     fatal("multiple definition of '{}'", key);
                 }
                 int r_new = fn_rank(fh.kind, fh.has_body, u);
@@ -2429,8 +2635,10 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         if (fw.fn->name == "free" && fw.fn->is_runtime) free_fn = fw.fn;
     }
 
-    // Collect TU init / TLS fini functions in link order.
-    for (usize u = 0; u < n_units; ++u) {
+    // Collect TU init / TLS fini functions in reverse link order (dependencies appear after
+    // dependents on POSIX link lines, matching ld.so topological shared-library init order),
+    // while preserving declaration order within each TU and explicit init_priority ordering.
+    for (usize u = n_units; u-- > 0;) {
         for (auto [prio, lidx] : units[u].tu_inits)
             if (lidx < fn_maps[u].size() && fn_maps[u][lidx]) all_tu_inits.push_back({prio, fn_maps[u][lidx]});
         if (units[u].tu_tls_fini >= 0 && usize(units[u].tu_tls_fini) < fn_maps[u].size())
@@ -2635,6 +2843,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             ng.relocs.push_back(nr);
         }
     }
+    Vec<Vec<Pair<IdRelocKind, i64>>> glob_live_ids(out.globals.size());
     for (usize u = 0; u < n_units; ++u) {
         for (const GlobalIdReloc& gr : units[u].global_id_relocs) {
             if (gr.global_idx >= glob_maps[u].size()) continue;
@@ -2647,10 +2856,12 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 i64 val = 0;
                 if (auto it = fp_id_maps[u].find(gr.local_id); it != fp_id_maps[u].end()) val = it->second;
                 std::memcpy(ng.data.data() + gr.offset, &val, min<usize>(gr.width, 8));
+                if (val) glob_live_ids[usize(gi)].push_back({IdRelocKind::FuncId, val});
             } else if (gr.kind == IdRelocKind::ClassId) {
                 i32 val = 0;
                 if (auto it = cid_maps[u].find(i32(gr.local_id)); it != cid_maps[u].end()) val = it->second;
                 std::memcpy(ng.data.data() + gr.offset, &val, min<usize>(gr.width, 4));
+                if (val) glob_live_ids[usize(gi)].push_back({IdRelocKind::ClassId, i64(val)});
             } else if (gr.kind == IdRelocKind::ExcTypeId) {
                 i32 val = 0;
                 if (auto it = exc_id_maps[u].find(i32(gr.local_id)); it != exc_id_maps[u].end()) val = it->second;
@@ -2659,6 +2870,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 i64 val = 0;
                 if (auto it = call_id_maps[u].find(gr.local_id); it != call_id_maps[u].end()) val = it->second;
                 std::memcpy(ng.data.data() + gr.offset, &val, min<usize>(gr.width, 8));
+                if (val) glob_live_ids[usize(gi)].push_back({IdRelocKind::CallableId, val});
             }
         }
         // Apply weak_addrs & weak_inits zeroing if the target function remained undefined.
@@ -2703,6 +2915,12 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 for (const Global::Reloc& r : g.relocs)
                     obj.relocs.push_back({r.offset + at, r.string_index, r.global_index, r.addend});
                 g.relocs.clear();
+                if (!glob_live_ids[usize(gids[k])].empty()) {
+                    auto& dst = glob_live_ids[usize(first)];
+                    auto& src = glob_live_ids[usize(gids[k])];
+                    dst.insert(dst.end(), src.begin(), src.end());
+                    src.clear();
+                }
                 moved[usize(gids[k])] = {first, at};
             }
             String start_s = "__start_" + sname_str, stop_s = "__stop_" + sname_str;
@@ -2719,14 +2937,51 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
                 }
     }
 
+    // Merge per-unit debug file/line tables when any unit carries -g metadata.
+    Vec<u32> dbg_loc_bases(n_units, 0);
+    {
+        UnorderedMap<StringView, u32> g_dbg_files;
+        for (usize u = 0; u < n_units; ++u) {
+            if (!units[u].has_debug || units[u].dbg_locs.empty()) continue;
+            dbg_loc_bases[u] = u32(out.debug_locs.size());
+            Vec<u32> fmap(units[u].dbg_files.size(), 0);
+            for (usize i = 0; i < units[u].dbg_files.size(); ++i) {
+                StringView fsv = units[u].dbg_files[i];
+                auto it = g_dbg_files.find(fsv);
+                if (it == g_dbg_files.end()) {
+                    u32 id = u32(out.debug_files.size());
+                    out.debug_files.emplace_back(fsv);
+                    g_dbg_files.emplace(StringView(out.debug_files.back()), id);
+                    fmap[i] = id;
+                } else {
+                    fmap[i] = it->second;
+                }
+            }
+            out.debug_locs.reserve(out.debug_locs.size() + units[u].dbg_locs.size());
+            for (const auto& [fi, li] : units[u].dbg_locs)
+                out.debug_locs.push_back({fi < fmap.size() ? fmap[fi] : 0u, li});
+        }
+        if (!out.debug_locs.empty()) {
+            for (const BodyJob& jb : body_jobs) {
+                if (!units[jb.unit].has_debug) continue;
+                u32 dl = jb.fn->decl_line;
+                u32 raw = dl & ~body_line_flag;
+                if (raw) jb.fn->decl_line = (raw + dbg_loc_bases[jb.unit]) | (dl & body_line_flag);
+            }
+        }
+    }
+
     // Phase 3: Materialize ONLY the winning function bodies & remap indices IN PARALLEL!
     Atomic<bool> mat_fail{false};
     Vec<Vec<Pair<Inst*, i64>>> job_fp_consts(any_external_import ? body_jobs.size() : 0);
     Vec<u8> job_has_ext(any_external_import ? body_jobs.size() : 0, 0);
     Vec<MatEdges> job_edges(body_jobs.size());
+    UnorderedMap<const Function*, u32> fn_to_job;
+    fn_to_job.reserve(body_jobs.size() * 2 + 16);
     u64 mat_work = 0;
     for (usize idx = 0; idx < body_jobs.size(); ++idx) {
         body_jobs[idx].fn->inline_id = u32(idx);
+        fn_to_job.emplace(body_jobs[idx].fn, u32(idx));
         mat_work += units[body_jobs[idx].unit].funcs[body_jobs[idx].local].body_slice.size() * 8;
     }
     parallel_for(iota_order(body_jobs.size()), max<u64>(mat_work, work_ns * body_jobs.size()), [&](u32 idx) {
@@ -2736,7 +2991,8 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
             &fp_id_maps[jb.unit], &cid_maps[jb.unit], &exc_id_maps[jb.unit], &call_id_maps[jb.unit], &units[jb.unit],
             any_external_import ? &job_fp_consts[idx] : nullptr,
             any_external_import ? &job_has_ext[idx] : nullptr,
-            &job_edges[idx]
+            &job_edges[idx],
+            dbg_loc_bases[jb.unit]
         };
         if (!materialize_func_body(jb.fn, units[jb.unit].funcs[jb.local], jb.local, ctx))
             mat_fail.store(true, std::memory_order_relaxed);
@@ -2892,7 +3148,7 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         }
     }
 
-    // Phase 4: Synthesize cross-TU merged dispatchers & master global_init / tls_fini!
+    // Phase 4: Iterative live-ID reachability + synthesize cross-TU merged dispatchers & master init/tls_fini!
     std::ranges::sort(fp_wide_arms, {}, &Pair<i64, Function*>::first);
     UnorderedMap<StringView, Vec<VArm>> voverrides_by_key;
     UnorderedMap<StringView, Vec<u32>> poly_by_base;
@@ -2902,172 +3158,6 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
         for (const auto& [vk, va] : mpc.voverrides) voverrides_by_key[vk].push_back(va);
         poly_by_base[mpc.type_key].push_back(mi);
         for (const auto& [bk, _] : mpc.bases) poly_by_base[bk].push_back(mi);
-    }
-    for (const auto& [dkey, dr] : disp_map) {
-        switch (dr.kind) {
-            case DispKind::FpPtr: {
-                Vec<Pair<i64, Function*>> arms;
-                if (auto it = fp_by_sig.find(dr.disp_key); it != fp_by_sig.end()) arms = it->second;
-                std::ranges::sort(arms, {}, &Pair<i64, Function*>::first);
-                bool sse_r = dr.fn->ret_ty == Ty::F64 || dr.fn->ret_ty == Ty::F32;
-                Function* wide_fb = dr.fp_can_wide ? fp_wide_fn[sse_r ? 1 : 0] : nullptr;
-                synth_fp_dispatcher(dr.fn, arms, false, wide_fb);
-                break;
-            }
-            case DispKind::FpWrap: {
-                Vec<Pair<i64, Function*>> arms;
-                if (auto it = callable_inv_by_wk.find(dr.disp_key); it != callable_inv_by_wk.end())
-                    arms.insert(arms.end(), it->second.begin(), it->second.end());
-                StringView psk = dr.aux_key.empty() ? dr.disp_key : dr.aux_key;
-                if (auto it = fp_by_sig.find(psk); it != fp_by_sig.end())
-                    arms.insert(arms.end(), it->second.begin(), it->second.end());
-                std::ranges::sort(arms, {}, &Pair<i64, Function*>::first);
-                synth_fp_dispatcher(dr.fn, arms, true, nullptr);
-                break;
-            }
-            case DispKind::CallableMgr: {
-                std::ranges::sort(callable_mgr_arms, {}, &Pair<i64, Function*>::first);
-                synth_callable_mgr(dr.fn, callable_mgr_arms);
-                break;
-            }
-            case DispKind::FpWide: {
-                synth_fp_wide(dr.fn, fp_wide_arms, dr.disp_key == "f");
-                break;
-            }
-            case DispKind::Virtual: {
-                Vec<VArm> arms;
-                if (auto it = voverrides_by_key.find(dr.disp_key); it != voverrides_by_key.end())
-                    arms = it->second;
-                Function* def_fn = nullptr;
-                if (!dr.is_pure && dr.default_unit < n_units && dr.default_local >= 0
-                    && usize(dr.default_local) < fn_maps[dr.default_unit].size())
-                    def_fn = fn_maps[dr.default_unit][usize(dr.default_local)];
-                synth_virtual_dispatcher(dr.fn, dr.cid_offset, dr.self_param, arms, def_fn, pure_virt_fn);
-                break;
-            }
-            case DispKind::DynCast: {
-                StringView from_key = dr.disp_key;
-                StringView tgt_key = dr.aux_key;
-                Vec<DynCastArm> arms;
-                auto bit = poly_by_base.find(from_key);
-                if (bit != poly_by_base.end())
-                for (u32 mi : bit->second) {
-                    const MergedPolyClass& mpc = merged_poly[mi];
-                    u32 of = 0, ot = 0;
-                    u32 from_cid_off = mpc.cid_offset;
-                    bool has_from = (mpc.type_key == from_key);
-                    if (!has_from) {
-                        auto it = mpc.bases.find(from_key);
-                        if (it == mpc.bases.end() || !it->second.is_public || it->second.is_ambiguous) continue;
-                        of = it->second.offset;
-                        from_cid_off = it->second.cid_offset;
-                    }
-                    auto make_rebase = [&](u32 at, u32 io) -> RebaseMeta {
-                        RebaseMeta rm;
-                        if (mpc.vbase_regions.empty()) return rm;
-                        auto region = [&](u32 o) -> const VBaseRegionMeta* {
-                            for (const VBaseRegionMeta& vr : mpc.vbase_regions)
-                                if (o >= vr.offset && o < vr.offset + vr.extent) return &vr;
-                            return nullptr;
-                        };
-                        const VBaseRegionMeta* ra = region(at);
-                        const VBaseRegionMeta* ri = region(io);
-                        if (ra == ri) return rm;
-                        rm.active = true;
-                        rm.from_vbase = ra != nullptr;
-                        rm.to_vbase = ri != nullptr;
-                        rm.from_cid_off = from_cid_off;
-                        rm.from_at = at;
-                        rm.to_ptr_off = ri ? ri->ptr_offset : 0;
-                        rm.to_off = ri ? (io - ri->offset) : io;
-                        return rm;
-                    };
-                    if (tgt_key.empty()) {
-                        // dynamic_cast<void*> -> offset to most-derived object (0).
-                        RebaseMeta rm = make_rebase(of, 0);
-                        if (rm.active || of != 0) arms.push_back({-i64(of), rm, mpc.cid});
-                        continue;
-                    }
-                    bool has_t = (mpc.type_key == tgt_key);
-                    if (!has_t) {
-                        auto it = mpc.bases.find(tgt_key);
-                        if (it == mpc.bases.end() || !it->second.is_public || it->second.is_ambiguous) continue;
-                        ot = it->second.offset;
-                    }
-                    RebaseMeta rm = make_rebase(of, ot);
-                    arms.push_back({i64(ot) - i64(of), rm, mpc.cid});
-                }
-                synth_dyncast_dispatcher(dr.fn, arms, tgt_key.empty() ? 0 : LONG_MIN);
-                break;
-            }
-            case DispKind::DynSize: {
-                StringView base_key = dr.disp_key;
-                u32 def_sz = dr.cid_offset;
-                Vec<Pair<i32, u32>> arms;
-                if (auto bit = poly_by_base.find(base_key); bit != poly_by_base.end())
-                    for (u32 mi : bit->second) {
-                        const MergedPolyClass& mpc = merged_poly[mi];
-                        if (mpc.type_key != base_key && mpc.size != def_sz) arms.push_back({mpc.cid, mpc.size});
-                    }
-                synth_dynsize_dispatcher(dr.fn, arms, def_sz);
-                break;
-            }
-            case DispKind::DynDel: {
-                StringView base_key = dr.disp_key;
-                Vec<Pair<i32, Function*>> arms;
-                if (auto bit = poly_by_base.find(base_key); bit != poly_by_base.end())
-                    for (u32 mi : bit->second) {
-                        const MergedPolyClass& mpc = merged_poly[mi];
-                        if (mpc.ddel_fn) arms.push_back({mpc.cid, mpc.ddel_fn});
-                    }
-                synth_del_dispatcher(dr.fn, arms);
-                break;
-            }
-            case DispKind::MemDel: {
-                StringView base_key = dr.disp_key;
-                Vec<Pair<i32, Function*>> arms;
-                if (auto bit = poly_by_base.find(base_key); bit != poly_by_base.end())
-                    for (u32 mi : bit->second) {
-                        const MergedPolyClass& mpc = merged_poly[mi];
-                        if (mpc.mdel_fn && mpc.type_key != base_key && !mpc.ddel_fn) arms.push_back({mpc.cid, mpc.mdel_fn});
-                    }
-                synth_del_dispatcher(dr.fn, arms);
-                break;
-            }
-            case DispKind::DynTypeid: {
-                Vec<Pair<i32, i32>> arms;
-                for (const MergedPolyClass& mpc : merged_poly) {
-                    if (mpc.type_info_sym.empty()) continue;
-                    if (auto* e = glob_sym.find(mpc.type_info_sym); e)
-                        arms.push_back({mpc.cid, e->val.out_idx});
-                }
-                synth_dyn_typeid(dr.fn, arms);
-                break;
-            }
-            case DispKind::ExcIsa: {
-                UnorderedMap<i32, Vec<Pair<i32, i64>>> matches;
-                for (const MergedExcType& a : merged_exc) {
-                    for (const MergedExcType& b : merged_exc) {
-                        if (a.gid == b.gid) continue;
-                        if (auto it = a.catchable_bases.find(b.type_key); it != a.catchable_bases.end()) {
-                            matches[a.gid].push_back({b.gid, it->second});
-                        } else if (a.is_ptr && b.is_void_ptr && (!a.ptr_const || b.ptr_const)) {
-                            matches[a.gid].push_back({b.gid, 1});
-                        }
-                    }
-                }
-                synth_exc_isa(dr.fn, matches);
-                break;
-            }
-            case DispKind::ExcFree: {
-                Vec<Pair<i32, Pair<Function*, u32>>> entries;
-                for (const MergedExcType& a : merged_exc)
-                    entries.push_back({a.gid, {a.dtor, a.header_size}});
-                synth_exc_free(dr.fn, entries, free_fn);
-                break;
-            }
-            default: break;
-        }
     }
 
     // Master __ftl_global_init (stably sorted by priority, preserving TU link order within same prio).
@@ -3098,13 +3188,389 @@ bool link_ir_units(const Vec<StringView>& blobs, const LinkIrOptions& opts, Modu
     }
     if (main_fn && master_init && !main_fn->blocks.empty()) {
         Block* eb = main_fn->blocks[0];
-        // Insert right after leading Arg/Alloca instructions in entry block.
         usize at = 0;
         while (at < eb->insts.size() && (eb->insts[at]->op == Op::Arg || eb->insts[at]->op == Op::Alloca)) ++at;
         Inst* call = main_fn->new_inst(Op::Call, Ty::None);
         call->callee = master_init;
         eb->insert_at(at, call);
         main_fn->inline_id = ~0u;
+    }
+
+    // Synthesize non-ID-filtered dispatchers (DynTypeid, ExcIsa, ExcFree) upfront.
+    UnorderedMap<const Function*, const DispRecord*> disp_by_fn;
+    disp_by_fn.reserve(disp_map.size() * 2 + 16);
+    for (const auto& [dkey, dr] : disp_map) {
+        disp_by_fn.emplace(dr.fn, &dr);
+        if (dr.kind == DispKind::DynTypeid) {
+            Vec<Pair<i32, i32>> arms;
+            for (const MergedPolyClass& mpc : merged_poly) {
+                if (mpc.type_info_sym.empty()) continue;
+                if (auto* e = glob_sym.find(mpc.type_info_sym); e)
+                    arms.push_back({mpc.cid, e->val.out_idx});
+            }
+            synth_dyn_typeid(dr.fn, arms);
+        } else if (dr.kind == DispKind::ExcIsa) {
+            UnorderedMap<i32, Vec<Pair<i32, i64>>> matches;
+            for (const MergedExcType& a : merged_exc) {
+                for (const MergedExcType& b : merged_exc) {
+                    if (a.gid == b.gid) continue;
+                    if (auto it = a.catchable_bases.find(b.type_key); it != a.catchable_bases.end()) {
+                        matches[a.gid].push_back({b.gid, it->second});
+                    } else if (a.is_ptr && b.is_void_ptr && (!a.ptr_const || b.ptr_const)) {
+                        matches[a.gid].push_back({b.gid, 1});
+                    }
+                }
+            }
+            synth_exc_isa(dr.fn, matches);
+        } else if (dr.kind == DispKind::ExcFree) {
+            Vec<Pair<i32, Pair<Function*, u32>>> entries;
+            for (const MergedExcType& a : merged_exc)
+                entries.push_back({a.gid, {a.dtor, a.header_size}});
+            synth_exc_free(dr.fn, entries, free_fn);
+        }
+    }
+
+    auto resolve_live_vdef = [&](const DispRecord& dr) -> Function* {
+        if (dr.is_pure || dr.default_unit >= n_units || dr.default_local < 0
+            || usize(dr.default_local) >= fn_maps[dr.default_unit].size())
+            return nullptr;
+        Function* df = fn_maps[dr.default_unit][usize(dr.default_local)];
+        if (!df || df->undefined || (!df->external_import && df->blocks.empty())) return nullptr;
+        return df;
+    };
+
+    // Phase 4b: Fixpoint reachability to discover live FuncIds, CallableIds, and ClassIds.
+    // Only dispatch arms whose ID is actually materialized in a reachable function or global are emitted.
+    Function* fp_raw_fn = nullptr;
+    Function* fp_raw_wide_fn = nullptr;
+    if (auto* e = fn_sym.find("__ftl_fnptr_raw"); e && e->val.has_body) fp_raw_fn = e->val.fn;
+    if (auto* e = fn_sym.find("__ftl_fnptr_raw_wide"); e && e->val.has_body) fp_raw_wide_fn = e->val.fn;
+    UnorderedSet<i64> live_fp_ids;
+    UnorderedSet<i64> live_call_ids;
+    UnorderedSet<i32> live_cids;
+    {
+        const bool has_cb_getters_p4 = !cb_getter_to_entry.empty();
+        Vec<Function*> q4;
+        q4.reserve(all_out_funcs.size() / 4 + 64);
+        Vec<u8> vg4(out.globals.size(), 0);
+        Vec<i32> gq4;
+        Vec<const DispRecord*> live_disps;
+        UnorderedSet<const DispRecord*> seen_disp;
+        for (Function* f : all_out_funcs) f->reachable = false;
+
+        auto enq4 = [&](Function* f) {
+            if (!f || f->external_import) return;
+            if (has_cb_getters_p4) {
+                if (auto cbit = cb_getter_to_entry.find(f); cbit != cb_getter_to_entry.end()) f = cbit->second;
+            }
+            if (f && !f->reachable) {
+                f->reachable = true;
+                q4.push_back(f);
+            }
+        };
+        auto enqg4 = [&](i32 gi) {
+            if (gi >= 0 && usize(gi) < out.globals.size() && !vg4[usize(gi)]) {
+                vg4[usize(gi)] = 1;
+                gq4.push_back(gi);
+            }
+        };
+
+        enq4(main_fn);
+        if (!main_fn && master_init) enq4(master_init);
+        for (const char* rname : {"__ftl_exit", "__ftl_ssp_init", "__ftl_glibc_bridge_start",
+                                  "__ftl_glibc_bridge_init", "__ftl_glibc_bridge_fini",
+                                  "__ftl_glibc_bridge_thread_main", "__ftl_thread_main",
+                                  "__ftl_sig_dispatch", "__ftl_host_sigmask", "__stack_chk_fail",
+                                  "__ftl_tls_fini", "_start"}) {
+            if (auto* e = fn_sym.find(rname); e) enq4(e->val.fn);
+        }
+        if (opts.export_extern_c) {
+            for (Function* f : all_out_funcs)
+                if (f->external_export && !f->undefined && !f->blocks.empty()) enq4(f);
+        }
+        if (!main_fn && opts.main_optional) {
+            for (Function* f : all_out_funcs)
+                if (!f->undefined && !f->blocks.empty() && !f->is_runtime) enq4(f);
+        }
+
+        auto expand_disp = [&](const DispRecord& dr) {
+            switch (dr.kind) {
+                case DispKind::FpPtr: {
+                    if (auto it = fp_by_sig.find(dr.disp_key); it != fp_by_sig.end())
+                        for (auto [gid, tf] : it->second)
+                            if (live_fp_ids.contains(gid)) enq4(tf);
+                    if (dr.fp_can_wide) {
+                        bool sse_r = dr.fn->ret_ty == Ty::F64 || dr.fn->ret_ty == Ty::F32;
+                        enq4(fp_wide_fn[sse_r ? 1 : 0]);
+                    }
+                    if (fp_raw_fn) enq4(fp_raw_fn);
+                    if (fp_raw_wide_fn) enq4(fp_raw_wide_fn);
+                    break;
+                }
+                case DispKind::FpWrap: {
+                    if (auto it = callable_inv_by_wk.find(dr.disp_key); it != callable_inv_by_wk.end())
+                        for (auto [gcid, tf] : it->second)
+                            if (live_call_ids.contains(gcid)) enq4(tf);
+                    StringView psk = dr.aux_key.empty() ? dr.disp_key : dr.aux_key;
+                    if (auto it = fp_by_sig.find(psk); it != fp_by_sig.end())
+                        for (auto [gid, tf] : it->second)
+                            if (live_fp_ids.contains(gid)) enq4(tf);
+                    break;
+                }
+                case DispKind::CallableMgr: {
+                    for (auto [gcid, mgr] : callable_mgr_arms)
+                        if (live_call_ids.contains(gcid)) enq4(mgr);
+                    break;
+                }
+                case DispKind::FpWide: {
+                    for (auto [gid, tf] : fp_wide_arms)
+                        if (live_fp_ids.contains(gid)) enq4(tf);
+                    break;
+                }
+                case DispKind::Virtual: {
+                    if (auto it = voverrides_by_key.find(dr.disp_key); it != voverrides_by_key.end())
+                        for (const VArm& arm : it->second)
+                            if (live_cids.contains(arm.cid)) enq4(arm.target);
+                    if (Function* df = resolve_live_vdef(dr)) enq4(df);
+                    else enq4(pure_virt_fn);
+                    break;
+                }
+                case DispKind::DynDel: {
+                    if (auto bit = poly_by_base.find(dr.disp_key); bit != poly_by_base.end())
+                        for (u32 mi : bit->second) {
+                            const MergedPolyClass& mpc = merged_poly[mi];
+                            if (mpc.ddel_fn && live_cids.contains(mpc.cid)) enq4(mpc.ddel_fn);
+                        }
+                    break;
+                }
+                case DispKind::MemDel: {
+                    if (auto bit = poly_by_base.find(dr.disp_key); bit != poly_by_base.end())
+                        for (u32 mi : bit->second) {
+                            const MergedPolyClass& mpc = merged_poly[mi];
+                            if (mpc.mdel_fn && mpc.type_key != dr.disp_key && !mpc.ddel_fn
+                                && live_cids.contains(mpc.cid))
+                                enq4(mpc.mdel_fn);
+                        }
+                    break;
+                }
+                default: break;
+            }
+        };
+
+        usize prev_fp = 0, prev_call = 0, prev_cid = 0;
+        for (;;) {
+            while (!q4.empty() || !gq4.empty()) {
+                while (!q4.empty()) {
+                    Function* f = take_back(q4);
+                    if (auto dit = disp_by_fn.find(f); dit != disp_by_fn.end()) {
+                        const DispRecord* dr = dit->second;
+                        if (dr->kind != DispKind::DynTypeid && dr->kind != DispKind::ExcIsa && dr->kind != DispKind::ExcFree) {
+                            if (seen_disp.insert(dr).second) live_disps.push_back(dr);
+                            expand_disp(*dr);
+                            continue;
+                        }
+                    }
+                    if (f->blocks.empty()) continue;
+                    for (Function* t : f->fnptr_table) enq4(t);
+                    if (auto jit = fn_to_job.find(f); jit != fn_to_job.end()) {
+                        const BodyJob& jb = body_jobs[jit->second];
+                        if (auto rit = units[jb.unit].relocs_by_fn.find(jb.local);
+                            rit != units[jb.unit].relocs_by_fn.end()) {
+                            for (usize ri : rit->second) {
+                                const InstIdReloc& ir = units[jb.unit].inst_relocs[ri];
+                                if (ir.kind == IdRelocKind::FuncId) {
+                                    if (auto it = fp_id_maps[jb.unit].find(ir.local_id);
+                                        it != fp_id_maps[jb.unit].end() && it->second)
+                                        live_fp_ids.insert(it->second);
+                                } else if (ir.kind == IdRelocKind::ClassId) {
+                                    if (auto it = cid_maps[jb.unit].find(i32(ir.local_id));
+                                        it != cid_maps[jb.unit].end() && it->second)
+                                        live_cids.insert(it->second);
+                                } else if (ir.kind == IdRelocKind::CallableId) {
+                                    if (auto it = call_id_maps[jb.unit].find(ir.local_id);
+                                        it != call_id_maps[jb.unit].end() && it->second)
+                                        live_call_ids.insert(it->second);
+                                }
+                            }
+                        }
+                    }
+                    if (f->inline_id < job_edges.size()) {
+                        const MatEdges& me = job_edges[f->inline_id];
+                        for (u32 k = 0; k < me.n_globs; ++k) enqg4(me.globs[k]);
+                        for (u32 k = 0; k < me.n_callees; ++k) enq4(me.callees[k]);
+                        continue;
+                    }
+                    for (const Block* b : f->blocks) {
+                        for (const Inst* i : b->insts) {
+                            if (i->op == Op::GlobalAddr && i->imm >= 0) enqg4(i32(i->imm));
+                            else if (i->op == Op::Call && i->callee) enq4(i->callee);
+                        }
+                    }
+                }
+                while (!gq4.empty()) {
+                    i32 gi = take_back(gq4);
+                    for (const Global::Reloc& r : out.globals[usize(gi)].relocs)
+                        if (r.global_index >= 0) enqg4(r.global_index);
+                    for (const auto& [kind, val] : glob_live_ids[usize(gi)]) {
+                        if (kind == IdRelocKind::FuncId) live_fp_ids.insert(val);
+                        else if (kind == IdRelocKind::ClassId) live_cids.insert(i32(val));
+                        else if (kind == IdRelocKind::CallableId) live_call_ids.insert(val);
+                    }
+                }
+            }
+            if (live_fp_ids.size() == prev_fp && live_call_ids.size() == prev_call && live_cids.size() == prev_cid)
+                break;
+            prev_fp = live_fp_ids.size();
+            prev_call = live_call_ids.size();
+            prev_cid = live_cids.size();
+            for (const DispRecord* dr : live_disps) expand_disp(*dr);
+        }
+    }
+
+    // Phase 4c: Synthesize ID-dependent dispatchers using ONLY the live IDs!
+    for (const auto& [dkey, dr] : disp_map) {
+        switch (dr.kind) {
+            case DispKind::FpPtr: {
+                Vec<Pair<i64, Function*>> arms;
+                if (auto it = fp_by_sig.find(dr.disp_key); it != fp_by_sig.end())
+                    for (auto [gid, tf] : it->second)
+                        if (live_fp_ids.contains(gid)) arms.push_back({gid, tf});
+                std::ranges::sort(arms, {}, &Pair<i64, Function*>::first);
+                bool sse_r = dr.fn->ret_ty == Ty::F64 || dr.fn->ret_ty == Ty::F32;
+                Function* wide_fb = dr.fp_can_wide ? fp_wide_fn[sse_r ? 1 : 0] : nullptr;
+                synth_fp_dispatcher(dr.fn, arms, false, wide_fb, fp_raw_fn, fp_raw_wide_fn);
+                break;
+            }
+            case DispKind::FpWrap: {
+                Vec<Pair<i64, Function*>> arms;
+                if (auto it = callable_inv_by_wk.find(dr.disp_key); it != callable_inv_by_wk.end())
+                    for (auto [gcid, tf] : it->second)
+                        if (live_call_ids.contains(gcid)) arms.push_back({gcid, tf});
+                StringView psk = dr.aux_key.empty() ? dr.disp_key : dr.aux_key;
+                if (auto it = fp_by_sig.find(psk); it != fp_by_sig.end())
+                    for (auto [gid, tf] : it->second)
+                        if (live_fp_ids.contains(gid)) arms.push_back({gid, tf});
+                std::ranges::sort(arms, {}, &Pair<i64, Function*>::first);
+                synth_fp_dispatcher(dr.fn, arms, true, nullptr);
+                break;
+            }
+            case DispKind::CallableMgr: {
+                Vec<Pair<i64, Function*>> arms;
+                for (auto [gcid, mgr] : callable_mgr_arms)
+                    if (live_call_ids.contains(gcid)) arms.push_back({gcid, mgr});
+                std::ranges::sort(arms, {}, &Pair<i64, Function*>::first);
+                synth_callable_mgr(dr.fn, arms);
+                break;
+            }
+            case DispKind::FpWide: {
+                Vec<Pair<i64, Function*>> arms;
+                for (auto [gid, tf] : fp_wide_arms)
+                    if (live_fp_ids.contains(gid)) arms.push_back({gid, tf});
+                synth_fp_wide(dr.fn, arms, dr.disp_key == "f");
+                break;
+            }
+            case DispKind::Virtual: {
+                Vec<VArm> arms;
+                if (auto it = voverrides_by_key.find(dr.disp_key); it != voverrides_by_key.end())
+                    for (const VArm& arm : it->second)
+                        if (live_cids.contains(arm.cid)) arms.push_back(arm);
+                Function* def_fn = resolve_live_vdef(dr);
+                synth_virtual_dispatcher(dr.fn, dr.cid_offset, dr.self_param, arms, def_fn, pure_virt_fn);
+                break;
+            }
+            case DispKind::DynCast: {
+                StringView from_key = dr.disp_key;
+                StringView tgt_key = dr.aux_key;
+                Vec<DynCastArm> arms;
+                auto bit = poly_by_base.find(from_key);
+                if (bit != poly_by_base.end())
+                for (u32 mi : bit->second) {
+                    const MergedPolyClass& mpc = merged_poly[mi];
+                    if (!live_cids.contains(mpc.cid)) continue;
+                    u32 of = 0, ot = 0;
+                    u32 from_cid_off = mpc.cid_offset;
+                    bool has_from = (mpc.type_key == from_key);
+                    if (!has_from) {
+                        auto it = mpc.bases.find(from_key);
+                        if (it == mpc.bases.end() || !it->second.is_public || it->second.is_ambiguous) continue;
+                        of = it->second.offset;
+                        from_cid_off = it->second.cid_offset;
+                    }
+                    auto make_rebase = [&](u32 at, u32 io) -> RebaseMeta {
+                        RebaseMeta rm;
+                        if (mpc.vbase_regions.empty()) return rm;
+                        auto region = [&](u32 o) -> const VBaseRegionMeta* {
+                            for (const VBaseRegionMeta& vr : mpc.vbase_regions)
+                                if (o >= vr.offset && o < vr.offset + vr.extent) return &vr;
+                            return nullptr;
+                        };
+                        const VBaseRegionMeta* ra = region(at);
+                        const VBaseRegionMeta* ri = region(io);
+                        if (ra == ri) return rm;
+                        rm.active = true;
+                        rm.from_vbase = ra != nullptr;
+                        rm.to_vbase = ri != nullptr;
+                        rm.from_cid_off = from_cid_off;
+                        rm.from_at = at;
+                        rm.to_ptr_off = ri ? ri->ptr_offset : 0;
+                        rm.to_off = ri ? (io - ri->offset) : io;
+                        return rm;
+                    };
+                    if (tgt_key.empty()) {
+                        RebaseMeta rm = make_rebase(of, 0);
+                        if (rm.active || of != 0) arms.push_back({-i64(of), rm, mpc.cid});
+                        continue;
+                    }
+                    bool has_t = (mpc.type_key == tgt_key);
+                    if (!has_t) {
+                        auto it = mpc.bases.find(tgt_key);
+                        if (it == mpc.bases.end() || !it->second.is_public || it->second.is_ambiguous) continue;
+                        ot = it->second.offset;
+                    }
+                    RebaseMeta rm = make_rebase(of, ot);
+                    arms.push_back({i64(ot) - i64(of), rm, mpc.cid});
+                }
+                synth_dyncast_dispatcher(dr.fn, arms, tgt_key.empty() ? 0 : LONG_MIN);
+                break;
+            }
+            case DispKind::DynSize: {
+                StringView base_key = dr.disp_key;
+                u32 def_sz = dr.cid_offset;
+                Vec<Pair<i32, u32>> arms;
+                if (auto bit = poly_by_base.find(base_key); bit != poly_by_base.end())
+                    for (u32 mi : bit->second) {
+                        const MergedPolyClass& mpc = merged_poly[mi];
+                        if (live_cids.contains(mpc.cid) && mpc.type_key != base_key && mpc.size != def_sz)
+                            arms.push_back({mpc.cid, mpc.size});
+                    }
+                synth_dynsize_dispatcher(dr.fn, arms, def_sz);
+                break;
+            }
+            case DispKind::DynDel: {
+                StringView base_key = dr.disp_key;
+                Vec<Pair<i32, Function*>> arms;
+                if (auto bit = poly_by_base.find(base_key); bit != poly_by_base.end())
+                    for (u32 mi : bit->second) {
+                        const MergedPolyClass& mpc = merged_poly[mi];
+                        if (mpc.ddel_fn && live_cids.contains(mpc.cid)) arms.push_back({mpc.cid, mpc.ddel_fn});
+                    }
+                synth_del_dispatcher(dr.fn, arms);
+                break;
+            }
+            case DispKind::MemDel: {
+                StringView base_key = dr.disp_key;
+                Vec<Pair<i32, Function*>> arms;
+                if (auto bit = poly_by_base.find(base_key); bit != poly_by_base.end())
+                    for (u32 mi : bit->second) {
+                        const MergedPolyClass& mpc = merged_poly[mi];
+                        if (mpc.mdel_fn && live_cids.contains(mpc.cid) && mpc.type_key != base_key && !mpc.ddel_fn)
+                            arms.push_back({mpc.cid, mpc.mdel_fn});
+                    }
+                synth_del_dispatcher(dr.fn, arms);
+                break;
+            }
+            default: break;
+        }
     }
 
     // Phase 5: Reachability BFS from main + roots -> populate out.funcs & check undefineds.

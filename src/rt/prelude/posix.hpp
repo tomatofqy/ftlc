@@ -923,33 +923,128 @@ const char* getprogname(void) { return "ftlc"; }
 int fallocate64(int fd, int mode, long off, long len) { return fallocate(fd, mode, off, len); }
 //@section-cr errno.h cerrno argp.h argz.h error.h string mutex system_error
 typedef int error_t;
+int* __errno_location(void);
+//@section-cr sys/epoll.h
+enum EPOLL_EVENTS { __FTL_EPOLL_ZERO = 0 };
+typedef enum EPOLL_EVENTS EPOLL_EVENTS;
+//@section-cr sys/types.h sys/mman.h sys/shm.h fcntl.h unistd.h
+typedef long __off_t;
+//@section-cr wordexp.h
+int wordexp(const char* words, wordexp_t* pwordexp, int flags);
+void wordfree(wordexp_t* pwordexp);
+//@section-cr pthread.h
+#ifdef __cplusplus
+extern "C" {
+#endif
+int pthread_attr_setaffinity_np(pthread_attr_t* attr, unsigned long cpusetsize, const cpu_set_t* cpuset);
+int pthread_attr_getaffinity_np(const pthread_attr_t* attr, unsigned long cpusetsize, cpu_set_t* cpuset);
+#ifdef __cplusplus
+}
+#endif
 //@section-cr execinfo.h
 int backtrace(void** buf, int size) {
-  (void)buf;
-  (void)size;
-  return 0;
+  if (!buf || size <= 0) return 0;
+  int n = 0;
+#if defined(__x86_64__) || defined(__aarch64__)
+  unsigned long* fp = (unsigned long*)__builtin_frame_address(0);
+  while (fp && n < size) {
+    unsigned long next = fp[0];
+    unsigned long ret = fp[1];
+    if (!ret) break;
+    buf[n++] = (void*)ret;
+    if (!next || next <= (unsigned long)fp || (next & 7UL) || next - (unsigned long)fp > (16UL << 20)) break;
+    fp = (unsigned long*)next;
+  }
+#endif
+  return n;
 }
 char** backtrace_symbols(void* const* buf, int size) {
   if (size <= 0) return (char**)malloc(sizeof(char*));
   unsigned long ptrs = (unsigned long)size * sizeof(char*);
-  unsigned long stride = 24;
+  unsigned long stride = 128;
   char* mem = (char*)malloc(ptrs + (unsigned long)size * stride);
   if (!mem) return 0;
   char** out = (char**)mem;
   char* s = mem + ptrs;
   for (int i = 0; i < size; i++) {
     out[i] = s;
-    snprintf(s, stride, "[%p]", buf ? buf[i] : (void*)0);
+    void* addr = buf ? buf[i] : (void*)0;
+    Dl_info info = {0, 0, 0, 0};
+    if (addr && dladdr(addr, &info) && (info.dli_sname || info.dli_fname)) {
+      const char* fn = info.dli_fname ? info.dli_fname : "";
+      if (info.dli_sname) {
+        unsigned long off = (unsigned long)addr - (unsigned long)info.dli_saddr;
+        snprintf(s, stride, "%s(%s+0x%lx) [%p]", fn, info.dli_sname, off, addr);
+      } else {
+        snprintf(s, stride, "%s [%p]", fn, addr);
+      }
+    } else {
+      snprintf(s, stride, "[%p]", addr);
+    }
     s += stride;
   }
   return out;
 }
 void backtrace_symbols_fd(void* const* buf, int size, int fd) {
-  char line[32];
+  char line[160];
   for (int i = 0; i < size; i++) {
-    int n = snprintf(line, sizeof line, "[%p]\n", buf ? buf[i] : (void*)0);
+    void* addr = buf ? buf[i] : (void*)0;
+    Dl_info info = {0, 0, 0, 0};
+    int n;
+    if (addr && dladdr(addr, &info) && (info.dli_sname || info.dli_fname)) {
+      const char* fn = info.dli_fname ? info.dli_fname : "";
+      if (info.dli_sname) {
+        unsigned long off = (unsigned long)addr - (unsigned long)info.dli_saddr;
+        n = snprintf(line, sizeof line, "%s(%s+0x%lx) [%p]\n", fn, info.dli_sname, off, addr);
+      } else {
+        n = snprintf(line, sizeof line, "%s [%p]\n", fn, addr);
+      }
+    } else {
+      n = snprintf(line, sizeof line, "[%p]\n", addr);
+    }
     if (n > 0) (void)write(fd, line, (unsigned long)n);
   }
+}
+//@section-cr omp.h
+typedef int omp_lock_t;
+typedef struct { long _s[3]; } omp_nest_lock_t;
+typedef enum omp_sched_t {
+  omp_sched_static = 1,
+  omp_sched_dynamic = 2,
+  omp_sched_guided = 3,
+  omp_sched_auto = 4
+} omp_sched_t;
+static inline void omp_set_num_threads(int n) { __ftl_omp_set_num_threads(n); }
+static inline int omp_get_num_threads(void) { return __ftl_omp_num_threads(); }
+static inline int omp_get_max_threads(void) { return __ftl_omp_max_threads(); }
+static inline int omp_get_thread_num(void) { return __ftl_omp_thread_num(); }
+static inline int omp_get_num_procs(void) { return __ftl_omp_num_procs(); }
+static inline int omp_in_parallel(void) { return __ftl_omp_in_parallel(); }
+static inline void omp_set_dynamic(int v) { __ftl_omp_set_dynamic(v); }
+static inline int omp_get_dynamic(void) { return __ftl_omp_get_dynamic(); }
+static inline void omp_set_nested(int v) { __ftl_omp_set_nested(v); }
+static inline int omp_get_nested(void) { return __ftl_omp_get_nested(); }
+static inline double omp_get_wtime(void) { return __ftl_omp_wtime(); }
+static inline double omp_get_wtick(void) { return __ftl_omp_wtick(); }
+static inline void omp_init_lock(omp_lock_t* l) { __ftl_omp_lock_init(l); }
+static inline void omp_destroy_lock(omp_lock_t* l) { __ftl_omp_lock_destroy(l); }
+static inline void omp_set_lock(omp_lock_t* l) { __ftl_omp_lock_set(l); }
+static inline void omp_unset_lock(omp_lock_t* l) { __ftl_omp_lock_unset(l); }
+static inline int omp_test_lock(omp_lock_t* l) { return __ftl_omp_lock_test(l); }
+static inline void omp_init_nest_lock(omp_nest_lock_t* l) { __ftl_omp_nest_lock_init(l->_s); }
+static inline void omp_destroy_nest_lock(omp_nest_lock_t* l) { __ftl_omp_nest_lock_destroy(l->_s); }
+static inline void omp_set_nest_lock(omp_nest_lock_t* l) { __ftl_omp_nest_lock_set(l->_s); }
+static inline void omp_unset_nest_lock(omp_nest_lock_t* l) { __ftl_omp_nest_lock_unset(l->_s); }
+static inline int omp_test_nest_lock(omp_nest_lock_t* l) { return __ftl_omp_nest_lock_test(l->_s); }
+static inline int omp_get_level(void) { return __ftl_omp_in_parallel() ? 1 : 0; }
+static inline int omp_get_active_level(void) { return __ftl_omp_in_parallel() ? 1 : 0; }
+static inline int omp_get_thread_limit(void) { return 256; }
+static inline void omp_set_max_active_levels(int n) { __ftl_omp_set_nested(n > 1); }
+static inline int omp_get_max_active_levels(void) { return __ftl_omp_get_nested() ? 2 : 1; }
+static inline void omp_set_schedule(omp_sched_t kind, int chunk) { (void)kind; (void)chunk; }
+static inline void omp_get_schedule(omp_sched_t* kind, int* chunk) {
+  if (kind) *kind = omp_sched_static;
+  if (chunk) *chunk = 0;
 }
 //@section-cr netinet/tcp.h
 struct tcp_info {

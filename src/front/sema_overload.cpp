@@ -585,7 +585,7 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
         f->user_std = in_user_std_;
         f->c_runtime = runtime_c_pos(pos_);
         f->param_cv = pcv;
-        f->extern_c = cxx() && user_extern_c_ && !in_runtime() && !cur_class_;
+        f->extern_c = cxx() && !cur_class_ && (in_runtime() ? rt_extern_c_ : user_extern_c_);
         if (unit_langs_ && !in_runtime() && !cur_ns_ && c_linkage()) f->c_linkage = cxx() ? 2 : 1;
         prog_.funcs.push_back(f);
         set_defaults(f, params);
@@ -2018,7 +2018,8 @@ class_ref:
                     || std::all_of(a->args().begin(), a->args().end(), [](Expr* x) { return x->ty && x->ty->is_arith(); })))
                 return tmp;
             if (a->kind == ExprKind::Str || (at->kind == TypeKind::Ptr && at->base->kind == TypeKind::Char)
-                || (at->kind == TypeKind::Array && at->base->kind == TypeKind::Char))
+                || (at->kind == TypeKind::Array && at->base->kind == TypeKind::Char)
+                || (at->is_integer() && null_ptr_const(a)))
                 return tmp;
             if (at->is_class() && is_init_list(at) && Types::unqual(at->sd->bindings.at(0).second.ty)->kind == TypeKind::Char)
                 return tmp;
@@ -4887,18 +4888,32 @@ int Parser::builtin_vs(Func* f, u32 sym, const Vec<Expr*>& ops) {
     Type* t0 = Types::unqual(unref(ops[0]->ty));
     bool enum_cmp = t0->is_enum && same_type(t0, Types::unqual(unref(ops[1]->ty)))
                     && contains(arith_ops + 5, arith_ops + 11, sym);
+    bool ptr_conv[2] = {};
     for (int i = 0; i < 2; ++i) {
         Type* t = Types::unqual(unref(ops[i]->ty));
         Vec<Func*> fs, hiders;
         if (t->is_struct() && t->sd && !lacks_conversions(t)) conversion_functions(t, fs, hiders);
-        if (any_of(fs, [](Func* c) { return !c->is_explicit && Types::unqual(unref(c->ty->base))->is_arith(); }))
+        bool has_arith = any_of(fs, [](Func* c) {
+            Type* r = Types::unqual(unref(c->ty->base));
+            return !c->is_explicit && r->is_arith() && !r->mem_of && !r->is_ptr();
+        });
+        bool has_ptr = any_of(fs, [](Func* c) {
+            Type* r = Types::unqual(unref(c->ty->base));
+            return !c->is_explicit && (r->is_ptr() || r->mem_of);
+        });
+        if (has_arith)
             b[i].kind = ConvSeq::User;
+        else if (has_ptr && (sym == arith_ops[9] || sym == arith_ops[10]))
+            b[i].kind = ConvSeq::User, ptr_conv[i] = true;
         else if (t->is_arith() && (!scoped_enum(t) || enum_cmp))
             b[i].kind = ConvSeq::Standard,
             b[i].rank = !enum_cmp && (t->kind <= TypeKind::UShort || t->is_enum) ? ConvSeq::Promotion : ConvSeq::Exact;
         else
             return 1;
     }
+    for (int i = 0; i < 2; ++i)
+        if (ptr_conv[i] && b[1 - i].kind == ConvSeq::Standard && null_ptr_const(ops[1 - i]))
+            b[1 - i].rank = ConvSeq::Conversion;
     bool better = false, worse = false;
     for (int i = 0; i < 2; ++i) {
         int o = compare_ics(conv_seq(f, f->ty->params[sret_count(f) + i], ops[i], i == 0 && has_this(f)), b[i]);

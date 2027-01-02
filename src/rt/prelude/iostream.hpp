@@ -1,7 +1,7 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Rysana, Inc.
 
-//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream
+//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream strstream backward/strstream
 inline ostream& __ftl_put_pad(ostream& o, const char* s, long n, long pfx, long w);
 inline ostream& (*__ftl_put_pad_p)(ostream& o, const char* s, long n, long pfx, long w) = nullptr;
 inline void (*__ftl_ios_fail_p)() = nullptr;
@@ -741,7 +741,7 @@ S&& operator<<(S&& os, const T& x) {
 template <class C> concept __ftl_wide_char = is_same_v<C, wchar_t> || is_same_v<C, char8_t> || is_same_v<C, char16_t> || is_same_v<C, char32_t>;
 template <__ftl_wide_char C> void operator<<(ostream&, C) = delete;
 template <__ftl_wide_char C> void operator<<(ostream&, const C*) = delete;
-//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream ?endl
+//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream strstream backward/strstream ?endl
 [[gnu::noinline]] inline void __ftl_unf(ostream& os, bool sync) {
   ostream::sentry k(os);
   if (k.__ok) {
@@ -757,11 +757,11 @@ int __ftl_endl_lazy();
   if (os.__sb) __ftl_lazy_sync = __ftl_endl_lazy(), __ftl_unf(os, true), __ftl_lazy_sync = false;
   return os;
 }
-//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream
+//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream strstream backward/strstream
 inline ostream& ends(ostream& os) { return os.put('\0'); }
-//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream ?flush
+//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream strstream backward/strstream ?flush
 inline ostream& flush(ostream& os) { return os.flush(); }
-//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream
+//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream strstream backward/strstream
 
 const char* __ftl_dec_parse(const char* p, const char* l, int neg, int fl, double* v);
 inline const char* __ftl_od_dec_parse(const char* p, const char* l, int neg, int fl, double* v) {
@@ -1413,7 +1413,7 @@ S&& operator>>(S&& is, T&& x) {
   (istream&)is >> (T&&)x;
   return (S&&)is;
 }
-//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream ?ws
+//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream strstream backward/strstream ?ws
 inline istream& ws(istream& is) {
   istream::sentry k(is, true);
   if (k) {
@@ -1426,7 +1426,7 @@ inline istream& ws(istream& is) {
   }
   return is;
 }
-//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream
+//@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream strstream backward/strstream
 template <> class basic_iostream<char, char_traits<char>> : public basic_istream<char>, public basic_ostream<char> {
  public:
   explicit basic_iostream(streambuf* sb) : basic_istream<char>(sb), basic_ostream<char>(sb) {}

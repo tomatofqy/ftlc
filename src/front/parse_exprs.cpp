@@ -348,6 +348,11 @@ void Parser::check_implicit_assign(Expr* l, Expr* r, SrcLoc loc) {
     else if (!obj_const(r) && any_of(t->sd->member_templates, [](TemplateDef* d) { return d->name == S_assign; })
              && member_template_takes(t, false, l, r, is_rvalue(r), false))
         return;
+    else if ((t->sd->sm.volatile_del & SmCopyAssign) && !obj_vol(r)
+             && any_of(t->sd->member_templates, [](TemplateDef* d) { return d->name == S_assign; })
+             && (member_template_takes(t, false, l, r, is_rvalue(r), obj_const(r))
+                 || (!obj_const(r) && member_template_takes(t, false, l, r, false, true))))
+        return;
     fatal(loc, "call to deleted {} assignment operator of '{}'{}", is_rvalue(r) ? "move" : "copy", Types::display(t),
           deleted_special_reason(t, is_rvalue(r) ? SmMoveAssign : SmCopyAssign));
 }
@@ -1018,8 +1023,8 @@ bool Parser::cond_no_common(const Expr* a, const Expr* b) {
 }
 
 bool Parser::null_ptr_const(const Expr* e) {
-    while (e->kind == ExprKind::Cast) e = e->a;
-    return e->kind == ExprKind::Int && e->ival == 0;
+    while (e && e->kind == ExprKind::Cast) e = e->a;
+    return e && e->kind == ExprKind::Int && e->ival == 0;
 }
 
 Type* Parser::composite_ptr(Type* a, Type* b) {
@@ -4858,7 +4863,7 @@ Expr* Parser::primary_full() {
             && (class_template
                 || (e->kind == EntryKind::Type
                     && (static_cast<Type*>(e->p)->is_class()
-                        || static_cast<Type*>(e->p)->is_string()))))) {
+                        || static_cast<Type*>(e->p)->is_owning()))))) {
         from_qualifiers(true);
         SrcLoc name_at = peek().loc();
         DeclSpec fds = decl_spec();

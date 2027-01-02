@@ -374,6 +374,7 @@ char* getenv(const char* name) {
     if (**e == *name && strncmp(*e, name, nl) == 0 && (*e)[nl] == '=') return *e + nl + 1;
   return 0;
 }
+char* secure_getenv(const char* name) { return getenv(name); }
 char** __ftl_env_owned;
 static void env_drop(const char* name, long nl) {
   long n = 0;
@@ -546,6 +547,7 @@ int WTERMSIG(int s) { return s & 0x7f; }
 int WIFSTOPPED(int s) { return (s & 0xff) == 0x7f; }
 int WSTOPSIG(int s) { return (s >> 8) & 0xff; }
 int WIFCONTINUED(int s) { return s == 0xffff; }
+int WCOREDUMP(int s) { return (s & 0x80) != 0; }
 int fcntl(int fd, int cmd, ...);
 long syscall(long n, ...);
 struct pollfd { int fd; short events; short revents; };
@@ -1172,7 +1174,18 @@ struct rusage {
   long ru_maxrss, ru_ixrss, ru_idrss, ru_isrss, ru_minflt, ru_majflt, ru_nswap, ru_inblock, ru_oublock, ru_msgsnd,
       ru_msgrcv, ru_nsignals, ru_nvcsw, ru_nivcsw;
 };
-typedef struct { unsigned long __bits[16]; } cpu_set_t;
+typedef struct __ftl_cpu_set_t { unsigned long __bits[16]; } cpu_set_t;
+int pthread_attr_setaffinity_np(pthread_attr_t* a, unsigned long cpusetsize, const cpu_set_t* cpuset) {
+  (void)a;
+  (void)cpusetsize;
+  (void)cpuset;
+  return 0;
+}
+int pthread_attr_getaffinity_np(const pthread_attr_t* a, unsigned long cpusetsize, cpu_set_t* cpuset) {
+  (void)a;
+  if (cpuset && cpusetsize) __builtin_memset(cpuset, 0, cpusetsize);
+  return 0;
+}
 int sched_getaffinity(int pid, unsigned long size, cpu_set_t* set);
 void CPU_ZERO(cpu_set_t* s) { for (int i = 0; i < 16; i++) s->__bits[i] = 0; }
 unsigned long CPU_ALLOC_SIZE(int n) { return (n + 63UL) / 64 * 8; }
@@ -1191,13 +1204,114 @@ int CPU_ISSET_S(int c, unsigned long size, const cpu_set_t* s) {
 void CPU_SET(int c, cpu_set_t* s) { CPU_SET_S(c, sizeof *s, s); }
 void CPU_CLR(int c, cpu_set_t* s) { CPU_CLR_S(c, sizeof *s, s); }
 int CPU_ISSET(int c, const cpu_set_t* s) { return CPU_ISSET_S(c, sizeof *s, s); }
+int CPU_EQUAL_S(unsigned long size, const cpu_set_t* a, const cpu_set_t* b) { return memcmp(a, b, size) == 0; }
 int CPU_EQUAL(const cpu_set_t* a, const cpu_set_t* b) { return memcmp(a, b, sizeof *a) == 0; }
+void CPU_AND_S(unsigned long size, cpu_set_t* d, const cpu_set_t* a, const cpu_set_t* b) {
+  for (unsigned long i = 0; i < size / 8; i++) d->__bits[i] = a->__bits[i] & b->__bits[i];
+}
+void CPU_OR_S(unsigned long size, cpu_set_t* d, const cpu_set_t* a, const cpu_set_t* b) {
+  for (unsigned long i = 0; i < size / 8; i++) d->__bits[i] = a->__bits[i] | b->__bits[i];
+}
+void CPU_XOR_S(unsigned long size, cpu_set_t* d, const cpu_set_t* a, const cpu_set_t* b) {
+  for (unsigned long i = 0; i < size / 8; i++) d->__bits[i] = a->__bits[i] ^ b->__bits[i];
+}
+void CPU_AND(cpu_set_t* d, const cpu_set_t* a, const cpu_set_t* b) { CPU_AND_S(sizeof *d, d, a, b); }
+void CPU_OR(cpu_set_t* d, const cpu_set_t* a, const cpu_set_t* b) { CPU_OR_S(sizeof *d, d, a, b); }
+void CPU_XOR(cpu_set_t* d, const cpu_set_t* a, const cpu_set_t* b) { CPU_XOR_S(sizeof *d, d, a, b); }
 int CPU_COUNT_S(unsigned long size, const cpu_set_t* s) {
   int c = 0;
   for (unsigned long i = 0; i < size / 8; i++) c += __builtin_popcountl(s->__bits[i]);
   return c;
 }
 int CPU_COUNT(const cpu_set_t* s) { return CPU_COUNT_S(sizeof *s, s); }
+__attribute__((weak)) int* __errno_location(void) { return &errno; }
+typedef struct {
+  unsigned long we_wordc;
+  char** we_wordv;
+  unsigned long we_offs;
+} wordexp_t;
+char* getenv(const char* name);
+void wordfree(wordexp_t* p) {
+  if (!p || !p->we_wordv) return;
+  for (unsigned long i = 0; i < p->we_wordc; i++) free(p->we_wordv[p->we_offs + i]);
+  free(p->we_wordv);
+  p->we_wordv = 0;
+  p->we_wordc = 0;
+}
+int wordexp(const char* words, wordexp_t* p, int flags) {
+  if (!words || !p) return 2;
+  unsigned long offs = (flags & 1) ? p->we_offs : 0;
+  if (flags & 8) wordfree(p);
+  if (!(flags & 2)) {
+    p->we_wordc = 0;
+    p->we_wordv = 0;
+    p->we_offs = offs;
+  }
+  unsigned long cap = p->we_offs + p->we_wordc + 8;
+  char** vec = (char**)realloc(p->we_wordv, cap * sizeof(char*));
+  if (!vec) return 1;
+  if (!p->we_wordv)
+    for (unsigned long i = 0; i < p->we_offs; i++) vec[i] = 0;
+  p->we_wordv = vec;
+  const char* s = words;
+  while (*s) {
+    while (*s == ' ' || *s == '\t' || *s == '\n') s++;
+    if (!*s) break;
+    unsigned long bcap = 128, blen = 0;
+    char* buf = (char*)malloc(bcap);
+    if (!buf) return 1;
+    int sq = 0, dq = 0;
+    if (*s == '~' && (s[1] == 0 || s[1] == '/' || s[1] == ' ' || s[1] == '\t')) {
+      const char* home = getenv("HOME");
+      if (home) {
+        unsigned long hl = strlen(home);
+        if (blen + hl + 1 > bcap) { bcap = blen + hl + 64; buf = (char*)realloc(buf, bcap); }
+        memcpy(buf + blen, home, hl);
+        blen += hl;
+      }
+      s++;
+    }
+    while (*s && (sq || dq || (*s != ' ' && *s != '\t' && *s != '\n'))) {
+      if (!dq && *s == '\'') { sq = !sq; s++; continue; }
+      if (!sq && *s == '"') { dq = !dq; s++; continue; }
+      if (!sq && *s == '\\' && s[1]) { s++; }
+      else if (!sq && *s == '$' && (s[1] == '{' || (s[1] >= 'A' && s[1] <= 'Z') || (s[1] >= 'a' && s[1] <= 'z') || s[1] == '_')) {
+        s++;
+        int braced = (*s == '{');
+        if (braced) s++;
+        const char* vs = s;
+        while ((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z') || (*s >= '0' && *s <= '9') || *s == '_') s++;
+        unsigned long vl = (unsigned long)(s - vs);
+        if (braced && *s == '}') s++;
+        char vn[128];
+        if (vl < sizeof vn) {
+          memcpy(vn, vs, vl);
+          vn[vl] = 0;
+          const char* val = getenv(vn);
+          if (val) {
+            unsigned long lv = strlen(val);
+            if (blen + lv + 1 > bcap) { bcap = blen + lv + 64; buf = (char*)realloc(buf, bcap); }
+            memcpy(buf + blen, val, lv);
+            blen += lv;
+          }
+        }
+        continue;
+      }
+      if (blen + 2 > bcap) { bcap *= 2; buf = (char*)realloc(buf, bcap); }
+      buf[blen++] = *s++;
+    }
+    buf[blen] = 0;
+    if (p->we_offs + p->we_wordc + 2 > cap) {
+      cap *= 2;
+      vec = (char**)realloc(p->we_wordv, cap * sizeof(char*));
+      if (!vec) { free(buf); return 1; }
+      p->we_wordv = vec;
+    }
+    p->we_wordv[p->we_offs + p->we_wordc++] = buf;
+  }
+  p->we_wordv[p->we_offs + p->we_wordc] = 0;
+  return 0;
+}
 long __ftl_phys_pages(int avail);
 unsigned long __ftl_auxval(unsigned long type);
 int __ftl_page_size(void);

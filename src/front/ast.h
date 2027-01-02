@@ -281,7 +281,7 @@ struct StructDef {
     u32 def_pos = 0, def_unit = 0;
     u32 field_pack = 0, field_pack_n = 0;
     struct SpecialMembers {
-        u8 deleted = 0, constraint = 0;
+        u8 deleted = 0, constraint = 0, volatile_del = 0;
         bool declared = false;
         bool del(u8 bits) const { return deleted & bits; }
     } sm;

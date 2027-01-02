@@ -102,7 +102,7 @@ void Parser::add_elem_cleanup(Expr* calls_of, usize mark, Expr* elem) {
 }
 
 void Parser::push_static_init(Var* g, Expr* c, SrcLoc loc, bool lazy, bool was_referenced) {
-    global_init_->body->list().push_back(expr_stmt(c, loc));
+    emit_global_init(g, c, loc);
     if (!lazy) return;
     lazy_statics_.push_back({global_init_, global_init_->body->list().size() - 1, g});
     g->referenced = was_referenced;
@@ -633,7 +633,8 @@ const Entry* Parser::lookup_in_ns(u32 ns, u32 sym, bool via_using, NsSeen* seen)
             continue;
         if (st[i].member
             && (st[i].kind != EntryKind::Type || !static_cast<Type*>(st[i].p)->is_struct()
-                || static_cast<Type*>(st[i].p)->sd->outer || static_cast<Type*>(st[i].p)->sd->name != sym))
+                || static_cast<Type*>(st[i].p)->sd->outer || static_cast<Type*>(st[i].p)->sd->name != sym
+                || static_cast<Type*>(st[i].p)->sd->ns != ns))
             continue;
         u32 n = st[i].ns;
         bool via_unnamed = false;

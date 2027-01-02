@@ -216,8 +216,16 @@ struct LinkImage {
 #endif
 };
 
+struct DwarfReloc {
+    u64 offset = 0;
+    i64 addend = 0;
+    u8 sec = 0;    // 0: .debug_info, 1: .debug_line, 2: .debug_frame
+    u8 target = 0; // 0: .text (R_64), 1: .debug_line (R_32), 2: .debug_frame (R_32), 3: .debug_abbrev (R_32)
+};
+
 Vec<Pair<const char*, String>> dwarf_sections(
-    const LinkImage& img, u64 text, const IR::Module& m, const Vec<u64>& glob_addr
+    const LinkImage& img, u64 text, const IR::Module& m, const Vec<u64>& glob_addr,
+    Vec<DwarfReloc>* relocs = nullptr
 );
 
 inline i32 add_tcb_global(IR::Module& m) {

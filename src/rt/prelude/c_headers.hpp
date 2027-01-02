@@ -1,7 +1,7 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Rysana, Inc.
 
-//@section-cr ucontext.h sys/ucontext.h signal.h csignal
+//@section-cr ucontext.h sys/ucontext.h signal.h csignal sys/wait.h
 typedef struct ucontext_t ucontext_t;
 typedef struct stack_t {
   void* ss_sp;
@@ -504,6 +504,19 @@ namespace abi {
 inline char* __cxa_demangle(const char* m, char* buf, size_t* n, int* status) { return std::__ftl_demangle(m, buf, n, status); }
 inline std::type_info* __cxa_current_exception_type() { return const_cast<std::type_info*>(std::__ftl_exc_type_info()); }
 }
+//@section exception cxxabi.h
+namespace __cxxabiv1 {
+struct __cxa_eh_globals;
+struct __ftl_cxa_eh_globals {
+  void* caughtExceptions;
+  unsigned int uncaughtExceptions;
+};
+extern "C" inline __cxa_eh_globals* __cxa_get_globals() noexcept {
+  static thread_local __ftl_cxa_eh_globals g{nullptr, 0};
+  g.uncaughtExceptions = static_cast<unsigned int>(std::uncaught_exceptions());
+  return reinterpret_cast<__cxa_eh_globals*>(&g);
+}
+}
 //@section ext/hash_map ext/hash_set
 namespace __gnu_cxx {
 template <class T> struct hash : std::hash<T> {};
@@ -585,8 +598,47 @@ constexpr int STB_LOCAL = 0, STB_GLOBAL = 1, STB_WEAK = 2, STT_NOTYPE = 0, STT_O
 constexpr unsigned char ELF64_ST_BIND(unsigned char i) { return i >> 4; }
 constexpr unsigned char ELF64_ST_TYPE(unsigned char i) { return i & 0xf; }
 constexpr unsigned char ELF64_ST_INFO(unsigned char b, unsigned char t) { return (b << 4) + (t & 0xf); }
+constexpr unsigned char ELF32_ST_BIND(unsigned char i) { return i >> 4; }
+constexpr unsigned char ELF32_ST_TYPE(unsigned char i) { return i & 0xf; }
+constexpr unsigned char ELF32_ST_INFO(unsigned char b, unsigned char t) { return (b << 4) + (t & 0xf); }
 constexpr unsigned ELF64_R_SYM(unsigned long i) { return i >> 32; }
 constexpr unsigned ELF64_R_TYPE(unsigned long i) { return i & 0xffffffff; }
+constexpr unsigned ELF32_R_SYM(unsigned i) { return i >> 8; }
+constexpr unsigned ELF32_R_TYPE(unsigned i) { return i & 0xff; }
+typedef unsigned short Elf32_Half;
+typedef unsigned int Elf32_Word;
+typedef int Elf32_Sword;
+typedef unsigned int Elf32_Addr;
+typedef unsigned int Elf32_Off;
+typedef unsigned short Elf32_Section;
+struct Elf32_Ehdr {
+  unsigned char e_ident[16];
+  Elf32_Half e_type, e_machine;
+  Elf32_Word e_version;
+  Elf32_Addr e_entry;
+  Elf32_Off e_phoff, e_shoff;
+  Elf32_Word e_flags;
+  Elf32_Half e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
+};
+struct Elf32_Phdr {
+  Elf32_Word p_type;
+  Elf32_Off p_offset;
+  Elf32_Addr p_vaddr, p_paddr;
+  Elf32_Word p_filesz, p_memsz, p_flags, p_align;
+};
+struct Elf32_Shdr {
+  Elf32_Word sh_name, sh_type, sh_flags;
+  Elf32_Addr sh_addr;
+  Elf32_Off sh_offset;
+  Elf32_Word sh_size, sh_link, sh_info, sh_addralign, sh_entsize;
+};
+struct Elf32_Sym {
+  Elf32_Word st_name;
+  Elf32_Addr st_value;
+  Elf32_Word st_size;
+  unsigned char st_info, st_other;
+  Elf32_Section st_shndx;
+};
 struct Elf64_Ehdr {
   unsigned char e_ident[16];
   Elf64_Half e_type, e_machine;
@@ -664,6 +716,14 @@ struct link_map {
   Elf64_Dyn* l_ld;
   link_map *l_next, *l_prev;
 };
+struct r_debug {
+  int r_version;
+  struct link_map* r_map;
+  Elf64_Addr r_brk;
+  enum { RT_CONSISTENT, RT_ADD, RT_DELETE } r_state;
+  Elf64_Addr r_ldbase;
+};
+extern r_debug _r_debug;
 struct dl_phdr_info {
   Elf64_Addr dlpi_addr;
   const char* dlpi_name;

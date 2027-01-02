@@ -116,7 +116,7 @@ Expr* Parser::as_string_operand(
     if (Expr* c = string_arg(e, copy_init, loc); c != e)
         return as_string_operand(c, raw_fn, str_fn, char_fn, cstr_fn, dst, loc);
     e = rvalue(e);
-    if (e->ty->nullp) e = cast(e, char_ptr_type);
+    if (e->ty->nullp || (copy_init && e->ty->is_integer() && null_ptr_const(e))) e = cast(e, char_ptr_type);
     if (e->ty->kind == TypeKind::Char) return rt_call(char_fn, {dst, e}, loc);
     if (e->ty->is_ptr() && e->ty->base->kind == TypeKind::Char) return rt_call(cstr_fn, {dst, e}, loc);
     if (e->ty->is_integer()) return rt_call(char_fn, {dst, e}, loc);
@@ -811,7 +811,15 @@ Type* Parser::deleted_copy_in(Type* t, bool construct, bool* via, int depth) {
     complete_lazy(t);
     StructDef* sd = t->sd;
     if (!sd || t->is_string()) return nullptr;
-    if (construct ? sd->sm.del(SmCopyCtor) : sd->sm.del(SmCopyAssign)) return t;
+    if (construct ? sd->sm.del(SmCopyCtor) : sd->sm.del(SmCopyAssign)) {
+        if (sd->sm.volatile_del & (construct ? SmCopyCtor : SmCopyAssign)) {
+            if (sd->lazy_members) lazy_named(sd, construct ? (sd->tmpl ? sd->tmpl->name : sd->name) : S_assign);
+            if (!sd->member_templates.empty()
+                && trait_value(construct ? "is_copy_constructible" : "is_copy_assignable", {t}))
+                return nullptr;
+        }
+        return t;
+    }
     if (!construct && sd->user_class && !has_user_copy_ops(t) && implicit_assign_deleted(t, false)) return t;
     if (lib_tuple_like(t)) {
         for (const Field& f : sd->fields)

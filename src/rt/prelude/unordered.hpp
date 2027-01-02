@@ -106,7 +106,7 @@ struct __ftl_cnode<K, V, false> {
   __ftl_cnode* next;
   __ftl_cnode* prev;
 };
-template <class K, class V, class H = hash<K>, class E = equal_to<K>, bool M = false, bool IB = true>
+template <class K, class V, class H = hash<K>, class E = equal_to<K>, bool M = false, bool IB = false>
 struct __ftl_otable : __ftl_value_maker<__ftl_otable<K, V, H, E, M, IB>, __ftl_cnode<K, V, __ftl_hcache<K, H>>, V> {
   using __ftl_lazy_members = void;
   using __ftl_relocatable = void;
@@ -224,10 +224,10 @@ struct __ftl_otable : __ftl_value_maker<__ftl_otable<K, V, H, E, M, IB>, __ftl_c
   void reserve(unsigned long cnt) {
     __cap(cnt, ls);
     cnt <<= ls;
-    if (cnt > (nb == 2 ? (unsigned long)(ls ? 0 : tiny) : nb)) reindex(16UL << (cnt > 16 ? 60 - __builtin_clzl(cnt - 1) : 0));
+    if (cnt > (nb == 2 ? (unsigned long)(ls || !IB ? 0 : tiny) : nb)) reindex(16UL << (cnt > 16 ? 60 - __builtin_clzl(cnt - 1) : 0));
   }
   void grow() {
-    if (nb == 2 ? n >= tiny || ls : (unsigned long)n << ls >= nb) reindex(nb == 2 ? 16 : nb * 2);
+    if (nb == 2 ? (!IB || n >= tiny || ls) : (unsigned long)n << ls >= nb) reindex(nb == 2 ? 16 : nb * 2);
   }
   template <bool mv> Node* newKey(const K& k) {
     static_assert(!mv || is_move_constructible_v<K>, "this moves the key into the container, and the key type cannot be moved");
@@ -299,7 +299,7 @@ struct __ftl_otable : __ftl_value_maker<__ftl_otable<K, V, H, E, M, IB>, __ftl_c
   }
   void insertMadeAt(Node* nd, unsigned long c, Node* f) {
     if constexpr (__builtin_ftl_exceptions()) {
-      if (nb == 2 ? n >= tiny || ls : (unsigned long)n << ls >= nb) {
+      if (nb == 2 ? (!IB || n >= tiny || ls) : (unsigned long)n << ls >= nb) {
         unsigned long cnt = nb == 2 ? 16 : nb * 2;
         Node** fresh = (Node**)__ftl_buckets(cnt, drop_made, nd);
         if (nb != 2) ::free(b);
@@ -489,7 +489,7 @@ struct __ftl_otable : __ftl_value_maker<__ftl_otable<K, V, H, E, M, IB>, __ftl_c
   Node* localFirst(unsigned long i) const { return i < bucket_count() ? skip(bk()[nb == 2 ? i >> 1 : i], i) : nullptr; }
   Node* localNext(Node* p, unsigned long i) const { return skip(p->bn, i); }
   void rehash_req(unsigned long cnt) {
-    if (nb == 2 && cnt <= tiny && n <= tiny && !ls) return;
+    if (nb == 2 && cnt <= tiny && (IB ? n <= tiny : !n) && !ls) return;
     __cap(cnt, 0);
     unsigned long c = 16;
     while (c < cnt || c < (unsigned long)n << ls) c <<= 1;

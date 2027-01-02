@@ -2570,6 +2570,15 @@ class Parser : TokenCursor, ParseState, SoftState {
     Func* statics_main_ = nullptr;
     Vec<StaticObj> tls_objs_;
     Var* static_seq_ = nullptr;
+    Func* tu_dtor_fn_ = nullptr;
+    Func* static_dtor_fn(SrcLoc loc);
+    UnorderedMap<Stmt*, Var*> init_stmt_var_;
+    Stmt* emit_global_init(Var* g, Expr* c, SrcLoc loc) {
+        Stmt* s = expr_stmt(c, loc);
+        global_init_->body->list().push_back(s);
+        if (g) init_stmt_var_[s] = g;
+        return s;
+    }
     bool static_needs_runtime_init(Type* ty) {
         if (ty->is_struct() || ty->needs_zero_init() || is_ctad_placeholder(ty)) return true;
         if (ty->kind == TypeKind::Array && ty->elem()->is_struct()) return true;
@@ -3143,6 +3152,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool extern_c_ = false;
     bool c_linkage() const { return !cxx() || extern_c_; }
     bool user_extern_c_ = false;
+    bool rt_extern_c_ = false;
     bool user_malloc_ = false;
     void note_volatile() {
         if (!in_runtime()) prog_.volatile_seen = true;
@@ -6018,6 +6028,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool default_ctor_deleted_by_parts(Type* t);
     bool default_ctor_inaccessible(const StructDef* sd, StructDef* e, bool base);
     bool implicit_default_ctor_deleted(Type* t);
+    bool defaulted_special_deleted(Type* cls, const Func* m);
     Func* check_assign_choice(Type* cls, Func* f, Expr* dst, SrcLoc loc, Expr* src = nullptr);
     usize closer(usize k) const { return bracket_close(toks_.data(), toks_.size(), k); }
     usize lambda_tparams_end(usize k) const {
@@ -6285,6 +6296,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Stmt* statement_scoped();
     [[gnu::noinline]] void c_block_edge(bool enter);
     Stmt* statement_inner();
+    Stmt* omp_stmt(SrcLoc loc);
     Stmt* list_expansion();
     void discarded_volatile_call(Stmt* s, usize e_from);
     Stmt* cond_decl_loop(Stmt* s, Stmt* init, Expr* c, u32 d0, SrcLoc loc);
